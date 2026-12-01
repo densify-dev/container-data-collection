@@ -12,8 +12,8 @@ Before tagging an official release, add its version, date and changes as the fir
 
 ### [GitHub release notes](https://github.com/densify-dev/container-data-collection/releases/tag/v4.9.1)
 
-#### What's Changed
-* Added support for mounting Kubex SaaS credentials secrets as volumes
+### Added
+* Support for mounting Kubex SaaS credentials secrets as volumes
 
 ## 4.9.0 — 2026-11-25
 
