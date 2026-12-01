@@ -15,6 +15,7 @@ jobs:
     outputs:
       is_official: ${{ steps.extract_tag.outputs.is_official }}
       release_notes: ${{ steps.changelog.outputs.notes }}
+      push_outcome: ${{ steps.push.outcome }}
     permissions:
       contents: read
       packages: write
@@ -226,7 +227,11 @@ jobs:
 
   github-release:
     needs: build-and-push
-    if: needs.build-and-push.outputs.is_official == 'true'
+    # Publish after a successful image push, even if SBOM or Helm steps fail.
+    if: >-
+      !cancelled() &&
+      needs.build-and-push.outputs.is_official == 'true' &&
+      needs.build-and-push.outputs.push_outcome == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

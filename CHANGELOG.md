@@ -6,7 +6,7 @@ This file documents changes to the Kubex Collector image.
 
 Version 4 introduced significant updates, moving from the [versions 1-3 repository](https://github.com/densify-dev/Container-Optimization-Data-Forwarder) (deprecated June 30, 2024) to this repository.
 
-Before tagging an official release, add its version, date and changes as the first `##` section (for example, `## 4.10.0 - 2027-01-01`). The workflow copies that section into the GitHub release and Helm chart changelog.
+Before tagging an official release, add its version, date and changes as the first `##` section (for example, `## 4.10.0 — 2027-01-01`). The workflow copies that section into the GitHub release and Helm chart changelog.
 
 ## 4.9.1 — 2026-12-01
 

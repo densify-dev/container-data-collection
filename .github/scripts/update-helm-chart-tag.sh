@@ -67,6 +67,7 @@ set_values_key floatingTag "${MAJOR_VERSION}"
 set_readme_default specificTag "${TAG}"
 set_readme_default floatingTag "${MAJOR_VERSION}"
 
+# Reruns do not add a changelog-only entry if the image tags already match.
 if git diff --quiet -- values.yaml README.md; then
   echo "Data collection image tags and README defaults already match ${TAG}; no update needed."
   exit 0
