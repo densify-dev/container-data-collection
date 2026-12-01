@@ -4,12 +4,13 @@
 # creates a branch on helm-charts from master, checks it out under
 # RUNNER_TEMP, patch-bumps the chart version, sets
 # images.dataCollection.specificTag and images.dataCollection.floatingTag
-# in values.yaml and in the README.md values table, then commits, pushes
-# and opens the PR.
+# in values.yaml and in the README.md values table, adds the release notes to
+# CHANGELOG.md, then commits, pushes and opens the PR.
 #
 # Env vars:
 #   TAG                - required, released image tag (e.g. 4.9.0)
 #   MAJOR_VERSION      - required, major version of TAG (e.g. 4)
+#   RELEASE_NOTES      - required, collector changelog section body for TAG
 #   GH_TOKEN           - required, app token with write access to CHARTS_REPO
 #   APP_SLUG           - required, GitHub App slug used as the commit author
 #   CHARTS_REPO        - required, e.g. densify-dev/helm-charts
@@ -20,6 +21,7 @@ set -euo pipefail
 
 : "${TAG:?TAG must be set}"
 : "${MAJOR_VERSION:?MAJOR_VERSION must be set}"
+: "${RELEASE_NOTES:?RELEASE_NOTES must be set}"
 : "${GH_TOKEN:?GH_TOKEN must be set}"
 : "${APP_SLUG:?APP_SLUG must be set}"
 : "${CHARTS_REPO:?CHARTS_REPO must be set}"
@@ -60,6 +62,16 @@ git clone --quiet --depth 1 --branch "${branch}" \
   "https://x-access-token:${GH_TOKEN}@github.com/${CHARTS_REPO}.git" "${work_dir}"
 cd "${work_dir}/${CHART_DIR}"
 
+set_values_key specificTag "${TAG}"
+set_values_key floatingTag "${MAJOR_VERSION}"
+set_readme_default specificTag "${TAG}"
+set_readme_default floatingTag "${MAJOR_VERSION}"
+
+if git diff --quiet -- values.yaml README.md; then
+  echo "Data collection image tags and README defaults already match ${TAG}; no update needed."
+  exit 0
+fi
+
 current_version="$(sed -n -E 's/^version: *//p' Chart.yaml)"
 if [[ ! "${current_version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
   echo "::error::unexpected chart version format: ${current_version}"
@@ -69,13 +81,22 @@ next_version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
 sed -i -E "s/^version: .*/version: ${next_version}/" Chart.yaml
 grep -q "^version: ${next_version}\$" Chart.yaml
 
-set_values_key specificTag "${TAG}"
-set_values_key floatingTag "${MAJOR_VERSION}"
-set_readme_default specificTag "${TAG}"
-set_readme_default floatingTag "${MAJOR_VERSION}"
+if ! changelog="$(awk -v version="${next_version}" -v tag="${TAG}" -v date="$(date -u +%F)" '
+  /^## \[/ && !inserted {
+    printf "## [%s] - %s\n\n### Changed\n- Updated the pinned data collection image tag to `%s`.\n\n", version, date, tag
+    printf "### Collector release notes\n\n%s\n\n---\n\n", ENVIRON["RELEASE_NOTES"]
+    inserted = 1
+  }
+  { print }
+  END { if (!inserted) exit 1 }
+' CHANGELOG.md)"; then
+  echo "::error::Could not insert the release entry in ${CHART_DIR}/CHANGELOG.md."
+  exit 1
+fi
+printf '%s\n' "${changelog}" > CHANGELOG.md
 
 changed="$(git diff --name-only | sort | tr '\n' ' ')"
-expected="${CHART_DIR}/Chart.yaml ${CHART_DIR}/README.md ${CHART_DIR}/values.yaml "
+expected="${CHART_DIR}/CHANGELOG.md ${CHART_DIR}/Chart.yaml ${CHART_DIR}/README.md ${CHART_DIR}/values.yaml "
 if [[ "${changed}" != "${expected}" ]]; then
   echo "::error::unexpected file set changed: ${changed}"
   exit 1
@@ -96,6 +117,7 @@ body_file="$(mktemp)"
   echo "- Set \`images.dataCollection.specificTag\` to \`${TAG}\` in values.yaml and README.md"
   echo "- Set \`images.dataCollection.floatingTag\` to \`${MAJOR_VERSION}\` in values.yaml and README.md"
   echo "- Bumped container-optimization-data-forwarder chart to ${next_version}"
+  echo "- Added collector release notes to the chart CHANGELOG.md"
   echo
   echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 } > "${body_file}"

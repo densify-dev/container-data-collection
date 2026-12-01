@@ -12,6 +12,9 @@ env:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    outputs:
+      is_official: ${{ steps.extract_tag.outputs.is_official }}
+      release_notes: ${{ steps.changelog.outputs.notes }}
     permissions:
       contents: read
       packages: write
@@ -29,22 +32,71 @@ jobs:
           tag=${GITHUB_REF#refs/tags/}
           # remove leading 'v' from semver tags (e.g. v4.2.3-alpha -> 4.2.3-alpha)
           tag=$(echo "${tag}" | sed -E 's/^v([0-9]+.*)$/\1/')
-          echo "tag=${tag}" >> $GITHUB_OUTPUT
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           
           # Check if this is an official release (not alpha, beta, rc, etc.)
           if [[ "${tag}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "is_official=true" >> $GITHUB_OUTPUT
+            echo "is_official=true" >> "$GITHUB_OUTPUT"
             # Extract major version (e.g., 4.2.2 -> 4)
             major_version=$(echo "${tag}" | sed -E 's/^([0-9]+)\.[0-9]+\.[0-9]+$/\1/')
-            echo "major_version=${major_version}" >> $GITHUB_OUTPUT
+            echo "major_version=${major_version}" >> "$GITHUB_OUTPUT"
           else
-            echo "is_official=false" >> $GITHUB_OUTPUT
-            echo "major_version=" >> $GITHUB_OUTPUT
+            echo "is_official=false" >> "$GITHUB_OUTPUT"
+            echo "major_version=" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check official release changelog
+        id: changelog
+        if: steps.extract_tag.outputs.is_official == 'true'
+        env:
+          VERSION: ${{ steps.extract_tag.outputs.tag }}
+        run: |
+          if ! notes=$(awk -v version="$VERSION" '
+            BEGIN {
+              release_url = ENVIRON["GITHUB_SERVER_URL"] "/" ENVIRON["GITHUB_REPOSITORY"] "/releases/tag/" ENVIRON["GITHUB_REF_NAME"]
+              self_link = "### [GitHub release notes](" release_url ")"
+            }
+            !comment && /^##[[:space:]]/ {
+              heading = $2
+              sub(/^v/, "", heading)
+              if (found || heading != version) exit
+              found = 1
+              next
+            }
+            {
+              line = $0
+              if (line == self_link) next
+              if (found) print
+              if (comment) {
+                end = index(line, "-->")
+                if (!end) next
+                line = substr(line, end + 3)
+                comment = 0
+              }
+              while (start = index(line, "<!--")) {
+                tail = substr(line, start + 4)
+                end = index(tail, "-->")
+                line = substr(line, 1, start - 1)
+                if (!end) {
+                  comment = 1
+                  break
+                }
+                line = line substr(tail, end + 3)
+              }
+              sub(/^[[:space:]]*([-+*]|[0-9]+[.)])[[:space:]]+(\[[ xX]\][[:space:]]*)?/, "", line)
+              if (found && line !~ /^[[:space:]]*(#|```|~~~)/ && line !~ /^[[:space:]*+_~`-]*$/) has_notes = 1
+            }
+            END { if (!has_notes) exit 1 }
+          ' CHANGELOG.md); then
+            echo "::error file=CHANGELOG.md::Update CHANGELOG.md with a non-empty top section for ${VERSION}."
+            exit 1
+          fi
+          delimiter=$(cat /proc/sys/kernel/random/uuid)
+          printf 'notes<<%s\n%s\n%s\n' "$delimiter" "$notes" "$delimiter" >> "$GITHUB_OUTPUT"
 
       - name: Get commit SHA
         id: get_sha
-        run: echo "sha=${GITHUB_SHA}" >> $GITHUB_OUTPUT
+        run: echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker with the containerd image store
         uses: docker/setup-docker-action@v5.7.0
@@ -160,13 +212,34 @@ jobs:
           owner: densify-dev
           repositories: helm-charts
 
-      - name: Open helm-charts PR to update the data collection image tag
+      - name: Open helm-charts PR to update the data collection image tag and changelog
         if: ${{ !cancelled() && steps.app_token.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
           APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
           TAG: ${{ steps.extract_tag.outputs.tag }}
           MAJOR_VERSION: ${{ steps.extract_tag.outputs.major_version }}
+          RELEASE_NOTES: ${{ steps.changelog.outputs.notes }}
           CHARTS_REPO: densify-dev/helm-charts
           CHART_DIR: charts/container-optimization-data-forwarder
         run: ./.github/scripts/update-helm-chart-tag.sh
+
+  github-release:
+    needs: build-and-push
+    if: needs.build-and-push.outputs.is_official == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          RELEASE_NOTES: ${{ needs.build-and-push.outputs.release_notes }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; leaving it unchanged."
+          else
+            gh release create "$TAG" --verify-tag --notes "$RELEASE_NOTES" --generate-notes
+          fi
