@@ -40,7 +40,7 @@ func createRange(n int) (r []int) {
 func getClusterLabelsEmbedder(query string) (cle clusterLabelsEmbedder) {
 	var qt queryType
 	var n int
-	if k := strings.Count(query, rightBrace); k > 0 {
+	if k := len(selectorEnds(query)); k > 0 {
 		qt, n = labeled, k
 	} else if strings.Contains(query, RightBracket) {
 		qt, n = aggregator, 1
@@ -122,15 +122,46 @@ func embedClusterLabels(query string, search string, indices []int, embed string
 	if !strings.Contains(query, search) {
 		return Empty, fmt.Errorf("embedClusterLabels: query %s does not include search string %s", query, search)
 	}
-	s := strings.Split(query, search)
-	n := len(s)
+	ends := selectorEnds(query)
+	var out strings.Builder
+	start := 0
 	for _, index := range indices {
-		if index >= n {
-			return Empty, fmt.Errorf("embedClusterLabels: requested index %d but only %d found for search string %s in query %s", index, n, search, query)
+		if index >= len(ends) {
+			return Empty, fmt.Errorf("embedClusterLabels: requested selector index %d in query %s", index, query)
 		}
-		s[index] = s[index] + embed
+		end := ends[index]
+		out.WriteString(query[start:end])
+		out.WriteString(embed)
+		start = end
 	}
-	return Join(search, s...), nil
+	out.WriteString(query[start:])
+	return out.String(), nil
+}
+
+func selectorEnds(query string) (ends []int) {
+	var quote byte
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		if quote != 0 {
+			if c == '\\' && quote != '`' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			quote = c
+		case '#':
+			for i+1 < len(query) && query[i+1] != '\n' {
+				i++
+			}
+		case '}':
+			ends = append(ends, i)
+		}
+	}
+	return
 }
 
 type WorkloadQueryWrapper struct {
@@ -275,6 +306,15 @@ func percentQuerySuffix(metric string, selector []string, adjust WrapperGenerato
 
 func DcgmPercentQuerySuffix(metric string, onWhat ...string) string {
 	return PercentQuerySuffix(metric, []string{Resource, NvidiaGpuResource}, onWhat...)
+}
+
+// QuotaUsageQuery deduplicates scrapes and gives the preferred resource key precedence over its fallbacks.
+func QuotaUsageQuery(metric, keys string, resources ...string) string {
+	var queries []string
+	for _, resource := range resources {
+		queries = append(queries, fmt.Sprintf(`max by (%s) (%s{type="used",resource=%q})`, keys, metric, resource))
+	}
+	return "(" + strings.Join(queries, " or ") + ")"
 }
 
 var clusterCommentQueryAdjusters map[string]QueryAdjuster

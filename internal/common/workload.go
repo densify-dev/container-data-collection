@@ -6,7 +6,6 @@ import (
 	"math"
 	"os"
 	"strings"
-	"time"
 
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
@@ -129,6 +128,25 @@ var (
 	EphemeralStorageUsageUtilization   = NewWorkloadMetricHolder(Ephemeral, Storage, Usage, Utilization)
 )
 
+// NetworkDeviceSelector excludes loopback and common internal virtual links, not CNI-managed uplinks.
+const NetworkDeviceSelector = `{device!~"lo|veth.*|docker.*|cilium.*|lxc.*|cali.*|flannel.*|cni[0-9]+|cbr[0-9]+|tunl0|vxlan(?:-v6)?[.]calico.*|wireguard[.]cali.*|wg-v6[.]cali.*|kube-ipvs0|eni[0-9a-f]{11}|azv.*|br-int|ovn-k8s-mp0|genev_sys_.*|ovs-system"}`
+
+func NetworkWorkloadQueries() map[*WorkloadMetricHolder]string {
+	window := "[" + Params.Collection.SampleRateSt + "m])"
+	receivedBytes := "irate(node_network_receive_bytes_total" + NetworkDeviceSelector + window
+	sentBytes := "irate(node_network_transmit_bytes_total" + NetworkDeviceSelector + window
+	receivedPackets := "irate(node_network_receive_packets_total" + NetworkDeviceSelector + window
+	sentPackets := "irate(node_network_transmit_packets_total" + NetworkDeviceSelector + window
+	return map[*WorkloadMetricHolder]string{
+		NetReceivedBytes:   receivedBytes,
+		NetSentBytes:       sentBytes,
+		NetTotalBytes:      sentBytes + " + " + receivedBytes,
+		NetReceivedPackets: receivedPackets,
+		NetSentPackets:     sentPackets,
+		NetTotalPackets:    sentPackets + " + " + receivedPackets,
+	}
+}
+
 // FilterTerminatedContainers returns deduplicated, non-terminated containers in
 // Running pods. Pass an empty initContainers selector for legacy metrics that
 // do not include init containers. Resource selectors apply only to input metrics.
@@ -163,7 +181,7 @@ func nodeReservationPercentQuery(resource string) string {
 	default:
 		allocatable = "kube_node_status_allocatable_" + resource + "{}"
 	}
-	return "100 * " + nodeRequestsQuery(resource, Empty) + " / sum(sum(" + allocatable + ") by (node)%s)"
+	return "100 * " + nodeRequestsQuery(resource, Empty) + " / sum(max(" + allocatable + ") by (node)%s)"
 }
 
 func nodeConditionalQueries(resource, suffix string) []string {
@@ -199,7 +217,7 @@ var conditionalMetricHolders = []*WorkloadMetricHolder{
 	GpuReservationPercent,
 }
 
-func GetConditionalMetricsWorkload(indicators map[string]int, indicator string, querySubToMetricFields map[string][]model.LabelName, entityKind string, subject string) {
+func GetConditionalMetricsWorkload(indicators map[string]int, indicator string, querySubToMetricFields map[string][]model.LabelName, entityKind string, subject string, fieldsFunc func([]model.LabelName) FieldsFunc) {
 	for _, f := range FoundIndicatorCounter(indicators, indicator) {
 		for i, q := range conditionalQueries[f] {
 			if q == Empty {
@@ -215,7 +233,11 @@ func GetConditionalMetricsWorkload(indicators map[string]int, indicator string, 
 					querySubs[j] = qs
 				}
 				query := fmt.Sprintf(q, querySubs...) + comment
-				qps[query] = &QueryProcessor{MetricFields: metricFields}
+				processor := &QueryProcessor{MetricFields: metricFields}
+				if fieldsFunc != nil {
+					processor.FF = fieldsFunc(metricFields)
+				}
+				qps[query] = processor
 			}
 			cmh := conditionalMetricHolders[i]
 			GetWorkloadQueryVariants(2, cmh.fileName, cmh.metricName, qps, entityKind, subject, nil)
@@ -246,33 +268,30 @@ func GetWorkloadQueryVariantsFieldConversion(callDepth int, fileName, metricName
 		return
 	}
 	clusterFiles := make(map[string]*os.File)
-	//If the History parameter is set to anything but default 1 then will loop through the calls starting with the current day\hour\minute interval and work backwards.
-	//This is done as the farther you go back in time the slower prometheus querying becomes and we have seen cases where will not run from timeouts on Prometheus.
-	//As a result if we do hit an issue with timing out on Prometheus side we still can send the current data and data going back to that point vs losing it all.
-	for historyInterval := 0; historyInterval < Params.Collection.HistoryInt; historyInterval++ {
-		rng := prov.CalculateRange(historyInterval)
-		for query, qp := range queryProcessors {
-			if crm, _, err := CollectMetric(callDepth+1, query, rng); err != nil {
-				LogErrorWithLevel(1, Warn, err, QueryFormat, metricName, query)
-			} else {
-				for cluster, result := range crm {
-					if result == nil || result.Matrix.Len() == 0 {
-						continue
-					}
-					file, initialized := clusterFiles[cluster]
-					if !initialized {
-						file = InitWorkloadFile(cluster, fileName, entityKind, csvHeaderFormat, metricName)
-						clusterFiles[cluster] = file
-					}
-					if file != nil {
-						fp := &FieldProvider{Cluster: cluster, MetricFields: qp.MetricFields, ConvF: qp.FF, QProv: prov}
-						if err = writeWorkload(file, cluster, result.Matrix, fp); err != nil {
-							LogError(err, ClusterFileFormat, cluster, fileName)
-						}
-					}
-				}
+	rng := prov.CalculateRange()
+	for query, processor := range queryProcessors {
+		results, _, err := CollectMetric(callDepth+1, query, rng)
+		for cluster, result := range results {
+			if result == nil || result.Error == errNoData {
+				delete(results, cluster)
 			}
 		}
+		ProcessResults(callDepth, results, err, query, func(cluster string, result model.Matrix) {
+			if result.Len() == 0 {
+				return
+			}
+			file, initialized := clusterFiles[cluster]
+			if !initialized {
+				file = InitWorkloadFile(cluster, fileName, entityKind, csvHeaderFormat, metricName)
+				clusterFiles[cluster] = file
+			}
+			if file != nil {
+				fp := &FieldProvider{Cluster: cluster, MetricFields: processor.MetricFields, ConvF: processor.FF, QProv: prov}
+				if err := writeWorkload(file, cluster, result, fp); err != nil {
+					LogError(err, ClusterFileFormat, cluster, fileName)
+				}
+			}
+		})
 	}
 	// close the workload files
 	for cluster, file := range clusterFiles {
@@ -285,14 +304,15 @@ func GetWorkloadQueryVariantsFieldConversion(callDepth int, fileName, metricName
 }
 
 func InitWorkloadFile(cluster, fileName, entityKind, csvHeaderFormat, metricName string) *os.File {
+	path := GetFileName(cluster, entityKind, fileName)
 	var err error
-	if _, err = os.Stat(fileName); err == nil {
-		err = fmt.Errorf("%s %v", fileName, os.ErrExist)
+	if _, err = os.Stat(path); err == nil {
+		err = fmt.Errorf("%s %v", path, os.ErrExist)
 		LogError(err, DefaultLogFormat, cluster, entityKind)
 		return nil
 	}
 	var workloadWrite *os.File
-	if workloadWrite, err = os.Create(GetFileName(cluster, entityKind, fileName)); err != nil {
+	if workloadWrite, err = os.Create(path); err != nil {
 		LogError(err, DefaultLogFormat, cluster, entityKind)
 		return nil
 	}
@@ -380,7 +400,7 @@ type TimeAndValues struct {
 
 type QueryProvider interface {
 	TimeAndValues(value *model.SamplePair) *TimeAndValues
-	CalculateRange(historyInterval int) *v1.Range
+	CalculateRange() *v1.Range
 }
 
 func IsValidValue(value *model.SamplePair) bool {
@@ -399,8 +419,8 @@ func (mtvp *MetricTimeAndValuesProvider) TimeAndValues(value *model.SamplePair) 
 	}
 }
 
-func (mtvp *MetricTimeAndValuesProvider) CalculateRange(historyInterval int) *v1.Range {
-	return TimeRangeForInterval(time.Duration(historyInterval))
+func (mtvp *MetricTimeAndValuesProvider) CalculateRange() *v1.Range {
+	return TimeRange()
 }
 
 var metricTimeAndValuesProvider = &MetricTimeAndValuesProvider{}

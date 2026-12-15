@@ -5,12 +5,91 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	cconf "github.com/densify-dev/container-config/config"
 	"github.com/densify-dev/container-data-collection/internal/common"
+	"github.com/densify-dev/container-data-collection/internal/node"
 	"github.com/prometheus/common/model"
 	"gopkg.in/yaml.v3"
 )
+
+func TestCpuUtilizationWeightsCoresAcrossReportingNodes(t *testing.T) {
+	promtool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is required for PromQL evaluation")
+	}
+	oldParams := common.Params
+	common.Params = &cconf.Parameters{Collection: &cconf.CollectionParameters{SampleRateSt: "1"}}
+	t.Cleanup(func() { common.Params = oldParams })
+
+	var series, expressions []map[string]any
+	add := func(metric, labels, values string) {
+		series = append(series, map[string]any{"series": metric + "{" + labels + "}", "values": values})
+	}
+	for index, cores := range []int{2, 16, 32} {
+		name := fmt.Sprintf("node%d", index)
+		ip := fmt.Sprintf("10.0.0.%d", index+1)
+		add("kube_pod_info", fmt.Sprintf(`node=%q,pod=%q,pod_ip=%q`, name, "node-exporter-"+name, ip), "1 1 1")
+		add("kube_node_labels", fmt.Sprintf(`node=%q,label_pool="workers"`, name), "1 1 1")
+		for cpu := range cores {
+			identity := fmt.Sprintf(`instance=%q,cpu="%d"`, ip+":9100", cpu)
+			add("node_cpu_seconds_total", identity+`,mode="idle"`, "0 20 40")
+			if index < 2 {
+				add("node_cpu_seconds_total", identity+`,mode="user"`, []string{"0 20 40", "0 0 0"}[index])
+			}
+		}
+	}
+	feature := &labelFeature{labelNames: []model.LabelName{"label_pool"}}
+	wrapper := QueryWrappersMap(feature)[common.HasInstanceLabelPodIp]
+	group := common.FormatRepeatedAuto(node.AggregateCpuUtilizationQuery(string(wrapper.ExporterLabel()), wrapper.Query.Wrap), "label_pool")
+	cluster := node.AggregateCpuUtilizationQuery("node,instance", func(q string) string { return "sum(" + q + ")" })
+	for _, test := range []struct{ query, labels string }{{group, `{label_pool="workers"}`}, {cluster, "{}"}} {
+		expressions = append(expressions, map[string]any{
+			"expr": test.query, "eval_time": "40s",
+			"exp_samples": []map[string]any{{"labels": test.labels, "value": (2.0 / 18.0) * 100}},
+		})
+	}
+	data, err := yaml.Marshal(map[string]any{"evaluation_interval": "20s", "tests": []map[string]any{{
+		"interval": "20s", "input_series": series, "promql_expr_test": expressions,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "cpu.yaml")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(promtool, "test", "rules", path).CombinedOutput(); err != nil {
+		t.Fatalf("promtool: %v\n%s", err, output)
+	}
+}
+
+func TestGroupIdentityAndNodeMembership(t *testing.T) {
+	const cluster = "test-group-identity"
+	clusterFeatures[cluster] = &labelFeature{labelNames: []model.LabelName{KarpenterLabel, EksLabel}}
+	t.Cleanup(func() {
+		delete(clusterFeatures, cluster)
+		delete(nodeGroups, cluster)
+	})
+	createNodeGroup(cluster, model.Matrix{
+		{Metric: model.Metric{KarpenterLabel: "default", common.Node: "worker2"}},
+		{Metric: model.Metric{KarpenterLabel: "default", common.Node: "worker"}},
+		{Metric: model.Metric{KarpenterLabel: "default", common.Node: "worker"}},
+	}, KarpenterLabel)
+	createNodeGroup(cluster, model.Matrix{
+		{Metric: model.Metric{EksLabel: "default", common.Node: "managed"}},
+	}, EksLabel)
+	pool, managed := groupKey{KarpenterLabel, "default"}, groupKey{EksLabel, "default"}
+	groups := nodeGroups[cluster]
+	if len(groups) != 2 || groups[pool].currentSize != 2 || groups[managed].currentSize != 1 {
+		t.Fatalf("unexpected group memberships: %v", groups)
+	}
+	if outputGroupName(cluster, pool) != "default" || !strings.HasSuffix(outputGroupName(cluster, managed), ":default") {
+		t.Fatal("colliding groups must have distinct output identities")
+	}
+}
 
 func TestNodeGroupResourceQueriesPromQL(t *testing.T) {
 	promtool, err := exec.LookPath("promtool")
@@ -69,6 +148,15 @@ func TestNodeGroupResourceQueriesPromQL(t *testing.T) {
 			}
 		}
 	}
+	add("kube_node_role", `node="worker-0",role="gpu"`, 1)
+	expressions = append(expressions, map[string]any{
+		"expr":      `count by (role) (` + buildCoreQuery([]string{"control-plane", "worker"}) + `)`,
+		"eval_time": "0m",
+		"exp_samples": []map[string]any{
+			{"labels": `{role="control-plane"}`, "value": 1}, {"labels": `{role="worker"}`, "value": 2},
+			{"labels": `{role="master"}`, "value": 1}, {"labels": `{role="infra"}`, "value": 1}, {"labels": `{role="other"}`, "value": 1},
+		},
+	})
 	for _, feature := range []clusterFeature{&labelFeature{labelNames: []model.LabelName{"label_pool"}}, &roleFeature{}} {
 		label := feature.LabelNames()[0]
 		check := func(query string, extraLabels string, perNode float64) {

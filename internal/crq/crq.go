@@ -103,13 +103,19 @@ func getExistingQuotas(cluster string, result model.Matrix) {
 			case common.LimitsCpu:
 				crqs[cluster][crqName].cpuLimit = common.IntMCores(v)
 			case common.RequestsCpu, common.Cpu:
-				crqs[cluster][crqName].cpuRequest = common.IntMCores(v)
+				if mcores := common.IntMCores(v); crqs[cluster][crqName].cpuRequest == common.UnknownValue || mcores < crqs[cluster][crqName].cpuRequest {
+					crqs[cluster][crqName].cpuRequest = mcores
+				}
 			case common.LimitsMem:
 				crqs[cluster][crqName].memLimit = common.IntMiB(v)
 			case common.RequestsMem, common.Memory:
-				crqs[cluster][crqName].memRequest = common.IntMiB(v)
-			case common.Pods:
-				crqs[cluster][crqName].podsLimit = int(lsv)
+				if mib := common.IntMiB(v); crqs[cluster][crqName].memRequest == common.UnknownValue || mib < crqs[cluster][crqName].memRequest {
+					crqs[cluster][crqName].memRequest = mib
+				}
+			case common.Pods, common.CountPods:
+				if resource == common.Pods || crqs[cluster][crqName].podsLimit == common.UnknownValue {
+					crqs[cluster][crqName].podsLimit = int(lsv)
+				}
 			default:
 			}
 		} else if typeUsed := val.Metric[common.Type]; typeUsed == common.Used {
@@ -122,8 +128,10 @@ func getExistingQuotas(cluster string, result model.Matrix) {
 				crqs[cluster][crqName].usageMemLimit = common.IntMiB(v)
 			case common.RequestsMem, common.Memory:
 				crqs[cluster][crqName].usageMemRequest = common.IntMiB(v)
-			case common.Pods:
-				crqs[cluster][crqName].usagePodsLimit = int(lsv)
+			case common.Pods, common.CountPods:
+				if resource == common.Pods || crqs[cluster][crqName].usagePodsLimit == common.UnknownValue {
+					crqs[cluster][crqName].usagePodsLimit = int(lsv)
+				}
 			default:
 			}
 		}
@@ -267,18 +275,19 @@ func Metrics() {
 	writeAttributes()
 
 	var metricField = []model.LabelName{labelCrq}
-	query = `sum(openshift_clusterresourcequota_usage{type="used", resource="limits.cpu"}) by (name) * 1000`
+	const metric = "openshift_clusterresourcequota_usage"
+	query = common.QuotaUsageQuery(metric, labelCrq, common.LimitsCpu) + " * 1000"
 	common.CpuLimits.GetWorkload(query, metricField, common.CrqEntityKind)
 
-	query = `sum(openshift_clusterresourcequota_usage{type="used", resource=~"cpu|requests\\.cpu"}) by (name) * 1000`
+	query = common.QuotaUsageQuery(metric, labelCrq, common.RequestsCpu, common.Cpu) + " * 1000"
 	common.CpuRequests.GetWorkload(query, metricField, common.CrqEntityKind)
 
-	query = `sum(openshift_clusterresourcequota_usage{type="used", resource="limits.memory"}) by (name)`
+	query = common.QuotaUsageQuery(metric, labelCrq, common.LimitsMem)
 	common.MemLimits.GetWorkload(query, metricField, common.CrqEntityKind)
 
-	query = `sum(openshift_clusterresourcequota_usage{type="used", resource=~"memory|requests\\.memory"}) by (name) / (1024 * 1024)`
+	query = common.QuotaUsageQuery(metric, labelCrq, common.RequestsMem, common.Memory) + " / (1024 * 1024)"
 	common.MemRequests.GetWorkload(query, metricField, common.CrqEntityKind)
 
-	query = `sum(openshift_clusterresourcequota_usage{type="used", resource="pods"}) by (name)`
+	query = common.QuotaUsageQuery(metric, labelCrq, common.Pods, common.CountPods)
 	common.PodsLimits.GetWorkload(query, metricField, common.CrqEntityKind)
 }

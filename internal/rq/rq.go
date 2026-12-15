@@ -82,13 +82,19 @@ func getExistingQuotas(cluster string, result model.Matrix) {
 			case common.LimitsCpu:
 				rq.cpuLimit = common.IntMCores(value)
 			case common.RequestsCpu, common.Cpu:
-				rq.cpuRequest = common.IntMCores(value)
+				if mcores := common.IntMCores(value); rq.cpuRequest == common.UnknownValue || mcores < rq.cpuRequest {
+					rq.cpuRequest = mcores
+				}
 			case common.LimitsMem:
 				rq.memLimit = common.IntMiB(value)
 			case common.RequestsMem, common.Memory:
-				rq.memRequest = common.IntMiB(value)
+				if mib := common.IntMiB(value); rq.memRequest == common.UnknownValue || mib < rq.memRequest {
+					rq.memRequest = mib
+				}
 			case common.CountPods, common.Pods:
-				rq.podsLimit = int(value)
+				if resource == common.Pods || rq.podsLimit == common.UnknownValue {
+					rq.podsLimit = int(value)
+				}
 			default:
 			}
 		} else if typeUsed := val.Metric[common.Type]; typeUsed == common.Used {
@@ -102,7 +108,9 @@ func getExistingQuotas(cluster string, result model.Matrix) {
 			case common.RequestsMem, common.Memory:
 				rq.usageMemRequest = common.IntMiB(value)
 			case common.CountPods, common.Pods:
-				rq.usagePodsLimit = int(value)
+				if resource == common.Pods || rq.usagePodsLimit == common.UnknownValue {
+					rq.usagePodsLimit = int(value)
+				}
 			default:
 			}
 		}
@@ -218,18 +226,19 @@ func Metrics() {
 
 	var metricField = []model.LabelName{common.Namespace, labelRQ}
 
-	query = `sum(kube_resourcequota{type="used", resource="limits.cpu"}) by (resourcequota,namespace) * 1000`
+	const metric, keys = "kube_resourcequota", "resourcequota,namespace"
+	query = common.QuotaUsageQuery(metric, keys, common.LimitsCpu) + " * 1000"
 	common.CpuLimits.GetWorkload(query, metricField, common.RqEntityKind)
 
-	query = `sum(kube_resourcequota{type="used", resource=~"cpu|requests\\.cpu"}) by (resourcequota,namespace) * 1000`
+	query = common.QuotaUsageQuery(metric, keys, common.RequestsCpu, common.Cpu) + " * 1000"
 	common.CpuRequests.GetWorkload(query, metricField, common.RqEntityKind)
 
-	query = `sum(kube_resourcequota{type="used", resource="limits.memory"}) by (resourcequota,namespace)`
+	query = common.QuotaUsageQuery(metric, keys, common.LimitsMem)
 	common.MemLimits.GetWorkload(query, metricField, common.RqEntityKind)
 
-	query = `sum(kube_resourcequota{type="used", resource=~"memory|requests\\.memory"}) by (resourcequota,namespace) / (1024 * 1024)`
+	query = common.QuotaUsageQuery(metric, keys, common.RequestsMem, common.Memory) + " / (1024 * 1024)"
 	common.MemRequests.GetWorkload(query, metricField, common.RqEntityKind)
 
-	query = `sum(kube_resourcequota{type="used", resource=~"pods|count\\/pods"}) by (resourcequota,namespace)`
+	query = common.QuotaUsageQuery(metric, keys, common.Pods, common.CountPods)
 	common.PodsLimits.GetWorkload(query, metricField, common.RqEntityKind)
 }

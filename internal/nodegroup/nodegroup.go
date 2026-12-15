@@ -2,7 +2,9 @@ package nodegroup
 
 import (
 	"fmt"
+	"math"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
@@ -16,14 +18,18 @@ type nodeGroup struct {
 	labelMap                                                                          map[string]string
 }
 
-var nodeGroups = make(map[string]map[string]*nodeGroup)
+type groupKey struct {
+	label model.LabelName
+	name  string
+}
+
+var nodeGroups = make(map[string]map[groupKey]*nodeGroup)
 
 func getNodeGroup(cluster string, ss *model.SampleStream, nodeGroupLabel model.LabelName) (ng *nodeGroup, f bool) {
 	var nodeGroupLabelValue model.LabelValue
 	nodeGroupLabelValue, f = ss.Metric[nodeGroupLabel]
 	if f {
-		nodeGroupValue := string(nodeGroupLabelValue)
-		ng, f = nodeGroups[cluster][nodeGroupValue]
+		ng, f = nodeGroups[cluster][groupKey{nodeGroupLabel, string(nodeGroupLabelValue)}]
 	}
 	return
 }
@@ -35,7 +41,9 @@ func getNodeGroupMetricString(cluster string, result model.Matrix, nodeGroupLabe
 			continue
 		}
 		for key, value := range ss.Metric {
-			common.AddToLabelMap(string(key), string(value), ng.labelMap)
+			if !common.IsScrapeLabel(string(key)) {
+				common.AddToLabelMap(string(key), string(value), ng.labelMap)
+			}
 		}
 	}
 }
@@ -59,9 +67,9 @@ func (ngmh *nodeGroupMetricHolder) getNodeGroupMetric(cluster string, result mod
 
 		switch ngmh.metric {
 		case common.CpuLimit:
-			nodeGroup.cpuLimit = value
+			nodeGroup.cpuLimit = int(math.Round(common.LastValue(ss)))
 		case common.CpuRequest:
-			nodeGroup.cpuRequest = value
+			nodeGroup.cpuRequest = int(math.Round(common.LastValue(ss)))
 		case common.CpuCapacity:
 			nodeGroup.cpuCapacity = value
 		case common.MemLimit:
@@ -87,7 +95,7 @@ func writeConfig() {
 	}
 }
 
-func writeConf(name string, cluster map[string]*nodeGroup) {
+func writeConf(name string, cluster map[groupKey]*nodeGroup) {
 	configWrite, err := os.Create(common.GetFileNameByType(name, common.NodeGroupEntityKind, common.Config))
 	if err != nil {
 		common.LogError(err, common.DefaultLogFormat, name, common.NodeGroupEntityKind)
@@ -106,7 +114,7 @@ func writeConf(name string, cluster map[string]*nodeGroup) {
 	}
 
 	for nodeGroupName, ng := range cluster {
-		if _, err = fmt.Fprintf(configWrite, "%s,%s,%s", common.FormatCurrentTime(), name, AdjustNodeGroupName(name, nodeGroupName)); err != nil {
+		if _, err = fmt.Fprintf(configWrite, "%s,%s,%s", common.FormatCurrentTime(), name, outputGroupName(name, nodeGroupName)); err != nil {
 			common.LogError(err, common.DefaultLogFormat, name, common.NodeGroupEntityKind)
 			return
 		}
@@ -131,7 +139,7 @@ func writeAttributes() {
 	}
 }
 
-func writeAttrs(name string, cluster map[string]*nodeGroup) {
+func writeAttrs(name string, cluster map[groupKey]*nodeGroup) {
 	attributeWrite, err := os.Create(common.GetFileNameByType(name, common.NodeGroupEntityKind, common.Attributes))
 	if err != nil {
 		common.LogError(err, common.DefaultLogFormat, name, common.NodeGroupEntityKind)
@@ -149,7 +157,7 @@ func writeAttrs(name string, cluster map[string]*nodeGroup) {
 		return
 	}
 	for nodeGroupName, ng := range cluster {
-		if _, err = fmt.Fprintf(attributeWrite, "%s,%s,NodeGroup,%s", name, AdjustNodeGroupName(name, nodeGroupName), name); err != nil {
+		if _, err = fmt.Fprintf(attributeWrite, "%s,%s,NodeGroup,%s", name, outputGroupName(name, nodeGroupName), name); err != nil {
 			common.LogError(err, common.DefaultLogFormat, name, common.NodeGroupEntityKind)
 			return
 		}
@@ -176,14 +184,26 @@ func writeAttrs(name string, cluster map[string]*nodeGroup) {
 	}
 }
 
-// overrideNodeGroupNameFieldsFunc assumes that the LAST field is the node group name
-func overrideNodeGroupNameFieldsFunc(cluster string, fields []string) ([]string, bool) {
-	l := len(fields)
-	ok := l >= 1
-	if ok {
-		fields[l-1] = AdjustNodeGroupName(cluster, fields[l-1])
+func outputGroupName(cluster string, key groupKey) string {
+	name := AdjustNodeGroupName(cluster, key.name)
+	if cf := clusterFeatures[cluster]; cf != nil && cf.Type() == labelType {
+		for _, label := range cf.LabelNames() {
+			if label == key.label {
+				break
+			}
+			if nodeGroups[cluster][groupKey{label, key.name}] != nil {
+				return string(key.label) + ":" + name
+			}
+		}
 	}
-	return fields, ok
+	return name
+}
+
+func groupFields(fields []model.LabelName) common.FieldsFunc {
+	return func(cluster string, values []string) ([]string, bool) {
+		values[0] = outputGroupName(cluster, groupKey{fields[0], values[0]})
+		return values, true
+	}
 }
 
 // getWorkload used to query for the workload data and then calls write workload
@@ -191,7 +211,7 @@ func getWorkload(wmh *common.WorkloadMetricHolder, query string, labelNames []mo
 	m := getQueryToMetricField(query, labelNames, ccqa)
 	qps := make(map[string]*common.QueryProcessor, len(m))
 	for q, mf := range m {
-		qps[q] = &common.QueryProcessor{MetricFields: mf, FF: overrideNodeGroupNameFieldsFunc}
+		qps[q] = &common.QueryProcessor{MetricFields: mf, FF: groupFields(mf)}
 	}
 	wmh.GetWorkloadQueryVariants(2, qps, common.NodeGroupEntityKind)
 }
@@ -207,7 +227,7 @@ func getQueryToMetricField(query string, labelNames []model.LabelName, ccqa comm
 }
 
 func (ngh *nodeGroupHolder) createNodeGroup(cluster string, result model.Matrix) {
-	if _, f := ensureLabelFeature(cluster); f {
+	if lf, f := ensureLabelFeature(cluster); f && slices.Contains(lf.labelNames, ngh.nodeGroupLabel) {
 		createNodeGroup(cluster, result, ngh.nodeGroupLabel)
 		getNodeGroupMetricString(cluster, result, ngh.nodeGroupLabel)
 	}
@@ -216,7 +236,7 @@ func (ngh *nodeGroupHolder) createNodeGroup(cluster string, result model.Matrix)
 func createNodeGroup(cluster string, result model.Matrix, labelName model.LabelName) {
 	if _, f := nodeGroups[cluster]; !f {
 		if l := result.Len(); l > 0 {
-			nodeGroups[cluster] = make(map[string]*nodeGroup, l)
+			nodeGroups[cluster] = make(map[groupKey]*nodeGroup, l)
 		}
 	}
 	for _, ss := range result {
@@ -229,7 +249,8 @@ func createNodeGroup(cluster string, result model.Matrix, labelName model.LabelN
 			nodeGroupName = string(name)
 		}
 		var ng *nodeGroup
-		if ng, f = nodeGroups[cluster][nodeGroupName]; !f {
+		key := groupKey{labelName, nodeGroupName}
+		if ng, f = nodeGroups[cluster][key]; !f {
 			ng = &nodeGroup{
 				// currentSize is initialized to 0!
 				cpuLimit:    common.UnknownValue,
@@ -240,14 +261,14 @@ func createNodeGroup(cluster string, result model.Matrix, labelName model.LabelN
 				memCapacity: common.UnknownValue,
 				labelMap:    make(map[string]string),
 			}
-			nodeGroups[cluster][nodeGroupName] = ng
+			nodeGroups[cluster][key] = ng
 		}
 		if name, f = ss.Metric[common.Node]; !f {
 			continue
 		} else {
 			nodeName = string(name)
 		}
-		if !strings.Contains(ng.nodes, nodeName) {
+		if !strings.Contains(common.Or+ng.nodes, common.Or+nodeName+common.Or) {
 			ng.nodes = ng.nodes + nodeName + common.Or
 			ng.currentSize++
 		}
@@ -350,6 +371,13 @@ func Metrics() {
 			configSuffix := QuerySuffixFmt(cf, common.ConfigSt, true)
 			ngh := &nodeGroupHolder{nodeGroupLabel: labelName}
 			ngmh := &nodeGroupMetricHolder{nodeGroupHolder: ngh}
+			if cf.Type() != labelType {
+				query := fmt.Sprintf("kube_node_labels{} * on (node) group_left (%s) (%s)", labelName,
+					common.FormatRepeatedAuto(cf.NodeAndGroupCoreQueryFmt(), labelName))
+				_, _ = common.CollectAndProcessMetric(ccqa(query), range5Min, func(cluster string, result model.Matrix) {
+					getNodeGroupMetricString(cluster, result, labelName)
+				})
+			}
 			for _, qualifier := range qualifiers {
 				for _, f := range common.FoundIndicatorCounter(foundUnified, qualifier) {
 					for res, coreQuery := range resourceCoreQueries[qualifier][f] {
@@ -361,19 +389,16 @@ func Metrics() {
 				}
 			}
 			configSuffix = QuerySuffixFmt(cf, common.ConfigSt, true, common.Resource)
-			queryFmt = fmt.Sprintf("sum(kube_node_status_capacity{}%s", configSuffix)
+			queryFmt = fmt.Sprintf("sum(max by (node, resource) (kube_node_status_capacity{})%s", configSuffix)
 			query = generateQuery(queryFmt, labelName, ccqa, common.Resource)
 			ngmh.metric = common.Capacity
 			_, _ = common.CollectAndProcessMetric(query, range5Min, ngmh.getNodeGroupMetric)
 		}
-		writeAttributes()
-		writeConfig()
-
 		nodeGroupLabels := cf.LabelNames()
 		var queryWrappers []*node.QueryWrapper
 
 		qmf := getQueryToMetricField(QuerySuffixFmt(cf, common.Metric, false), nodeGroupLabels, ccqa)
-		common.GetConditionalMetricsWorkload(foundUnified, common.Request, qmf, common.NodeGroupEntityKind, common.Metric)
+		common.GetConditionalMetricsWorkload(foundUnified, common.Request, qmf, common.NodeGroupEntityKind, common.Metric, groupFields)
 
 		query = CountQueryFmt(cf)
 		getWorkload(common.CurrentSize, query, nodeGroupLabels, ccqa)
@@ -383,8 +408,7 @@ func Metrics() {
 
 		if common.HasNodeExporter(range5Min) {
 			for _, qw := range qws {
-				query = fmt.Sprintf(`sum(irate(node_cpu_seconds_total{mode!="idle"}[%sm])) by (%s) / on (%s) group_left count(node_cpu_seconds_total{mode="idle"}) by (%s) *100`, common.Params.Collection.SampleRateSt, qw.MetricField[0], qw.MetricField[0], qw.MetricField[0])
-				query = qw.Query.GenerateWrapper(node.SumToAverage, nil).Wrap(query)
+				query = node.AggregateCpuUtilizationQuery(string(qw.ExporterLabel()), qw.Query.Wrap)
 				getWorkload(common.CpuUtilization, query, nodeGroupLabels, ccqa)
 
 				query = qw.Query.Wrap(`(node_memory_MemTotal_bytes{} - node_memory_MemFree_bytes{})`)
@@ -411,40 +435,22 @@ func Metrics() {
 				query = qw.SumQuery.Wrap(`(irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]))`)
 				getWorkload(common.DiskTotalOps, query, nodeGroupLabels, ccqa)
 
-				query = qw.SumQuery.Wrap(`irate(node_network_receive_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.NetReceivedBytes, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_network_transmit_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.NetSentBytes, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_network_transmit_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_network_receive_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.NetTotalBytes, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_network_receive_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.NetReceivedPackets, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_network_transmit_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.NetSentPackets, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_network_transmit_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_network_receive_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.NetTotalPackets, query, nodeGroupLabels, ccqa)
+				for metric, networkQuery := range common.NetworkWorkloadQueries() {
+					getWorkload(metric, qw.SumQuery.Wrap(networkQuery), nodeGroupLabels, ccqa)
+				}
 			}
 		} else {
 			common.LogAll(1, common.Error, "entity=%s prometheus node exporter metrics not present for any cluster", common.NodeGroupEntityKind)
 		}
 
 		if common.HasDcgmExporter(range5Min) {
-			gwmhs := map[string]*common.WorkloadMetricHolder{
-				common.Empty:               common.GpuUtilizationAvg,
-				node.GpuPercentQuerySuffix: common.GpuUtilizationGpusAvg,
-			}
 			// All DCGM queries are transformed using label_replace to have the node label
 			qw := queryWrappersMap[common.HasNodeLabel]
-			for q, wmh := range gwmhs {
-				query = fmt.Sprintf("avg(%s) by (%s)", common.SafeDcgmGpuUtilizationQuery+q, qw.MetricField[0])
-				query = qw.Query.GenerateWrapper(node.SumToAverage, nil).Wrap(query)
-				getWorkload(wmh, query, nodeGroupLabels, ccqa)
-			}
+			average := qw.Query.GenerateWrapper(node.SumToAverage, nil)
+			query = average.Wrap("avg by (node) (" + common.SafeDcgmGpuUtilizationQuery + ")")
+			getWorkload(common.GpuUtilizationAvg, query, nodeGroupLabels, ccqa)
+			query = average.Wrap(node.GpuUtilizationInDevicesQuery())
+			getWorkload(common.GpuUtilizationGpusAvg, query, nodeGroupLabels, ccqa)
 			query = fmt.Sprintf(" 100 * avg(%s) by (%s)", common.DcgmExporterLabelReplace("DCGM_FI_DEV_FB_USED{} / (DCGM_FI_DEV_FB_USED{} + DCGM_FI_DEV_FB_FREE{})"), qw.MetricField[0])
 			query = qw.Query.GenerateWrapper(node.SumToAverage, nil).Wrap(query)
 			getWorkload(common.GpuMemUtilizationAvg, query, nodeGroupLabels, ccqa)
@@ -458,5 +464,7 @@ func Metrics() {
 			common.LogAll(1, common.Info, "entity=%s Nvidia DCGM exporter metrics not present for any cluster", common.NodeGroupEntityKind)
 		}
 	}
+	writeAttributes()
+	writeConfig()
 	common.UnregisterClusterQueryExclusion(common.ExcComment)
 }

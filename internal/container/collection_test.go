@@ -1,11 +1,46 @@
 package container
 
 import (
+	"encoding/csv"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
 	"github.com/prometheus/common/model"
 )
+
+func TestDaemonSetSizePrefersScheduledWithPerDaemonSetFallback(t *testing.T) {
+	promtool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is required for PromQL evaluation")
+	}
+	fixture := fmt.Sprintf(`
+tests:
+  - input_series:
+      - {series: 'kube_daemonset_status_current_number_scheduled{namespace="ns",daemonset="present",job="a"}', values: '8'}
+      - {series: 'kube_daemonset_status_number_available{namespace="ns",daemonset="present",job="b"}', values: '6'}
+      - {series: 'kube_daemonset_status_number_available{namespace="ns",daemonset="fallback"}', values: '2'}
+      - {series: 'kube_daemonset_status_current_number_scheduled{namespace="ns",daemonset="zero"}', values: '0'}
+      - {series: 'kube_daemonset_status_number_available{namespace="ns",daemonset="zero"}', values: '1'}
+    promql_expr_test:
+      - expr: %s
+        eval_time: 0m
+        exp_samples:
+          - {labels: '{namespace="ns",daemonset="present"}', value: 8}
+          - {labels: '{namespace="ns",daemonset="fallback"}', value: 2}
+          - {labels: '{namespace="ns",daemonset="zero"}', value: 0}
+`, daemonSetSizeQuery)
+	path := filepath.Join(t.TempDir(), "daemonset.yaml")
+	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(promtool, "test", "rules", path).CombinedOutput(); err != nil {
+		t.Fatalf("promtool: %v\n%s", err, output)
+	}
+}
 
 func TestJvmLabelsDoNotAffectContainerLookup(t *testing.T) {
 	const cluster = "standard-label-test"
@@ -46,5 +81,70 @@ func TestJvmLabelsDoNotAffectContainerLookup(t *testing.T) {
 	mh.getContainerMetric(cluster, model.Matrix{standard})
 	if _, ok := c.runtimes.getRuntime(JvmRuntimeName); !ok {
 		t.Fatal("JVM sample with standard identity labels did not match its container")
+	}
+}
+
+func TestResourceWorkloadSpansPodReplacements(t *testing.T) {
+	c := &container{}
+	producer := &containerWorkloadProducer{c: c}
+	metric := common.CpuRequests
+	add := func(samples ...model.SamplePair) bool {
+		return producer.collectResource(metric, &model.SampleStream{Values: samples}, common.MCores[float64])
+	}
+	if !add(model.SamplePair{Timestamp: 2, Value: 0.25}, model.SamplePair{Timestamp: 3, Value: 0.25}) {
+		t.Fatal("first sample series did not set the attribute")
+	}
+	if add(model.SamplePair{Timestamp: 1, Value: 0.1}, model.SamplePair{Timestamp: 2, Value: 0.5}) {
+		t.Fatal("earlier replica overwrote the attribute")
+	}
+	workload := c.resources[metric]
+	if len(workload.values) != 3 || workload.values[1] != 0.1 || workload.values[2] != 0.5 || workload.values[3] != 0.25 {
+		t.Fatalf("unexpected replica merge: %v", workload.values)
+	}
+}
+
+func TestOrphanHpaAttributesHaveTargetsAndMatchTheHeader(t *testing.T) {
+	isolateOwnerships(t)
+	t.Chdir(t.TempDir())
+	const cluster, namespaceName = "cluster", "app"
+	path := common.GetExtraFileNameByType(cluster, common.Hpa, common.Attributes)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldHpas := hpaMaps
+	hpaMaps = map[bool]hpaMap{
+		true: {}, false: {},
+	}
+	t.Cleanup(func() { hpaMaps = oldHpas })
+	target := func(metric string, value model.SampleValue) *model.SampleStream {
+		return &model.SampleStream{
+			Metric: model.Metric{
+				common.Namespace: namespaceName, model.LabelName(hpath.getTypeLabelName()): "orphan",
+				model.LabelName(strKind): "Deployment", model.LabelName(strName): "missing",
+				model.LabelName(metricNameLabel): model.LabelValue(metric), model.LabelName(metricTargetTypeLabel): "utilization",
+			},
+			Values: []model.SamplePair{{Value: value}},
+		}
+	}
+	hpath.getHpa(cluster, model.Matrix{target("cpu", 70), target("memory", 50), target("cpu", 70)})
+	writeHpaAttrs(cluster, hpaMaps[false][cluster])
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	rows, err := csv.NewReader(file).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || len(rows[0]) != 11 || rows[1][5] != "orphan" || rows[1][10] != "cpu|utilization|70.000###memory|utilization|50.000" {
+		t.Fatalf("unexpected HPA CSV: %v", rows)
+	}
+	hpath.getHpaMetricString(cluster, model.Matrix{{
+		Metric: model.Metric{common.Namespace: namespaceName, model.LabelName(hpath.getTypeLabelName()): "label-only"},
+	}})
+	labelOnly := hpaMaps[false][cluster][namespaceName]["label-only"]
+	if labelOnly == nil || len(labelOnly.targetMetrics) != 0 {
+		t.Fatalf("expected no placeholder target metrics for label-only HPA, got %+v", labelOnly)
 	}
 }

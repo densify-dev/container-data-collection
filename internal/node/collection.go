@@ -2,6 +2,8 @@ package node
 
 import (
 	"fmt"
+	"math"
+	"slices"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
 	"github.com/prometheus/common/model"
@@ -62,7 +64,7 @@ func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
 			switch res {
 			case common.Cpu:
 				setValue(&n.cpuCapacity, value)
-				setValue(&n.cpuCapacityMcores, common.MCores(value))
+				n.cpuCapacityMcores = common.IntMCores(value)
 			case common.Memory:
 				setValue(&n.memCapacity, value)
 			case model.LabelValue(common.NvidiaGpuResource):
@@ -78,14 +80,11 @@ func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
 			switch res {
 			case common.Cpu:
 				setValue(&n.cpuAllocatable, value)
-				setValue(&n.cpuAllocatableMcores, common.MCores(value))
+				n.cpuAllocatableMcores = common.IntMCores(value)
 			case common.Memory:
 				setValue(&n.memAllocatable, value)
 			case model.LabelValue(common.NvidiaGpuResource):
 				setValue(&n.gpuAllocatable, value)
-				// if gpuTotal, gpuReplicas were not set from a label, take the gpuAllocatable value
-				setValueIfUnknown(&n.gpuTotal, value)
-				setValueIfUnknown(&n.gpuReplicas, value)
 			case model.LabelValue(common.Pods):
 				setValue(&n.podsAllocatable, value)
 			case ephemeralStorage:
@@ -95,14 +94,14 @@ func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
 			}
 		case common.CpuCapacity:
 			setValue(&n.cpuCapacity, value)
-			setValue(&n.cpuCapacityMcores, common.MCores(value))
+			n.cpuCapacityMcores = common.IntMCores(value)
 		case common.MemCapacity:
 			setValue(&n.memCapacity, value)
 		case common.PodsCapacity:
 			setValue(&n.podsCapacity, value)
 		case common.CpuAllocatable:
 			setValue(&n.cpuAllocatable, value)
-			setValue(&n.cpuAllocatableMcores, common.MCores(value))
+			n.cpuAllocatableMcores = common.IntMCores(value)
 		case common.MemAllocatable:
 			setValue(&n.memAllocatable, value)
 		case common.PodsAllocatable:
@@ -114,7 +113,7 @@ func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
 		case common.Limits:
 			switch res {
 			case common.Cpu:
-				setValue(&n.cpuLimit, common.MCores(value))
+				n.cpuLimit = common.IntMCores(value)
 				common.WriteWorkload(nwp, nodeWorkloadWriters, common.CpuLimits, ss, common.MCores[float64])
 			case common.Memory:
 				setValue(&n.memLimit, common.MiB(value))
@@ -128,7 +127,7 @@ func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
 		case common.Requests:
 			switch res {
 			case common.Cpu:
-				setValue(&n.cpuRequest, common.MCores(value))
+				n.cpuRequest = common.IntMCores(value)
 				common.WriteWorkload(nwp, nodeWorkloadWriters, common.CpuRequests, ss, common.MCores[float64])
 			case common.Memory:
 				setValue(&n.memRequest, common.MiB(value))
@@ -140,10 +139,10 @@ func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
 				common.WriteWorkload(nwp, nodeWorkloadWriters, common.EphemeralStorageRequests, ss, nil)
 			}
 		case common.CpuLimit:
-			setValue(&n.cpuLimit, value)
+			n.cpuLimit = int(math.Round(value))
 			common.WriteWorkload(nwp, nodeWorkloadWriters, common.CpuLimits, ss, nil)
 		case common.CpuRequest:
-			setValue(&n.cpuRequest, value)
+			n.cpuRequest = int(math.Round(value))
 			common.WriteWorkload(nwp, nodeWorkloadWriters, common.CpuRequests, ss, nil)
 		case common.MemLimit:
 			setValue(&n.memLimit, value)
@@ -160,6 +159,8 @@ func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
 			if n.gpuMemTotal == common.UnknownValue {
 				setValue(&n.gpuMemTotal, value)
 			}
+		case gpuTotalMetric:
+			setValueIfUnknown(&n.gpuTotal, value)
 		}
 	}
 }
@@ -181,11 +182,11 @@ func getNodeMetricString(cluster string, result model.Matrix) {
 		for key, value := range ss.Metric {
 			k := string(key)
 			v := string(value)
-			var i int
 			if isGpuLabel(k) {
-				i = 1
+				srcMaps[1][k] = v
+			} else if !common.IsScrapeLabel(k) {
+				srcMaps[0][k] = v
 			}
-			srcMaps[i][k] = v
 			// record the role as an applicable role for the cluster (required for nodegroups)
 			if key == common.Role {
 				var nodeRoles map[model.LabelValue]bool
@@ -215,6 +216,9 @@ func getNodeTaints(cluster string, result model.Matrix) {
 			key:    string(ss.Metric[common.Key]),
 			value:  string(ss.Metric[common.Value]),
 			effect: string(ss.Metric[common.Effect]),
+		}
+		if slices.ContainsFunc(n.taints, func(existing *taint) bool { return *existing == *t }) {
+			continue
 		}
 		n.taints = append(n.taints, t)
 	}

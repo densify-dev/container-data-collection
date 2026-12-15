@@ -31,7 +31,7 @@ func ProcessResults(callDepth int, resultMap ClusterResultMap, err error, query 
 
 func ProcessResultsErrorLogLevel(callDepth int, resultMap ClusterResultMap, err error, query string, matrixFunc ClusterMatrixFunc, level LogLevel) {
 	if err != nil {
-		LogErrorWithLevel(callDepth+1, level, err, QueryFormat, query)
+		LogErrorWithLevel(callDepth+1, level, err, QueryFormat, Empty, query)
 	} else {
 		for cluster, result := range resultMap {
 			if result.Error == nil {

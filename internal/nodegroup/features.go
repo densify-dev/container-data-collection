@@ -71,6 +71,7 @@ func QueryWrappersMap(cf clusterFeature) map[string]*node.QueryWrapper {
 				Suffix: podIpSuffix,
 			},
 			MetricField: []model.LabelName{common.Node},
+			ScrapeField: common.Instance,
 		},
 		common.HasNodeLabel: {
 			Query: &common.WorkloadQueryWrapper{

@@ -69,6 +69,7 @@ var typeOwnerLabels = []model.LabelName{common.Namespace, model.LabelName(ownerN
 var fullOwnerLabels = append(typeOwnerLabels, model.LabelName(ownerKind))
 
 type metricHolder struct {
+	gpuExporter  string
 	metric       string
 	isOTelMetric bool
 }
@@ -149,65 +150,76 @@ func (mh *metricHolder) getContainerMetric(cluster string, result model.Matrix) 
 		case common.Limits:
 			switch resource {
 			case common.Memory:
-				c.memLimit = common.IntMiB(value)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.MemoryLimits, ss, common.MiB[float64])
+				if cwp.collectResource(common.MemoryLimits, ss, common.MiB[float64]) {
+					c.memLimit = common.IntMiB(value)
+				}
 			case common.Cpu:
-				c.cpuLimit = common.IntMCores(value)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.CpuLimits, ss, common.MCores[float64])
+				if cwp.collectResource(common.CpuLimits, ss, common.MCores[float64]) {
+					c.cpuLimit = common.IntMCores(value)
+				}
 			case common.NvidiaGpuResource:
-				if common.GetGpuExporterType(range5Min, cluster) == common.Dcgm {
+				if common.GetGpuExporterType(range5Min, cluster) == common.Dcgm && cwp.collectResource(common.GpuLimits, ss, nil) {
 					c.gpuLimit = int(value)
 					c.gpuLimitFloat = value
-					common.WriteWorkload(cwp, containerWorkloadWriters, common.GpuLimits, ss, nil)
 				}
 			case common.EphemeralStorage:
-				c.ephemeralStorageLimit = common.IntMiB(value)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.EphemeralStorageLimits, ss, nil)
+				if cwp.collectResource(common.EphemeralStorageLimits, ss, nil) {
+					c.ephemeralStorageLimit = common.IntMiB(value)
+				}
 			}
 		case common.Requests:
 			switch resource {
 			case common.Memory:
-				c.memRequest = common.IntMiB(value)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.MemoryRequests, ss, common.MiB[float64])
+				if cwp.collectResource(common.MemoryRequests, ss, common.MiB[float64]) {
+					c.memRequest = common.IntMiB(value)
+				}
 			case common.Cpu:
-				c.cpuRequest = common.IntMCores(value)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.CpuRequests, ss, common.MCores[float64])
+				if cwp.collectResource(common.CpuRequests, ss, common.MCores[float64]) {
+					c.cpuRequest = common.IntMCores(value)
+				}
 			case common.NvidiaGpuResource:
-				if common.GetGpuExporterType(range5Min, cluster) == common.Dcgm {
+				if common.GetGpuExporterType(range5Min, cluster) == common.Dcgm && cwp.collectResource(common.GpuRequests, ss, nil) {
 					c.gpuRequest = int(value)
 					c.gpuRequestFloat = value
-					common.WriteWorkload(cwp, containerWorkloadWriters, common.GpuRequests, ss, nil)
 				}
 			case common.EphemeralStorage:
-				c.ephemeralStorageRequest = common.IntMiB(value)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.EphemeralStorageRequests, ss, nil)
+				if cwp.collectResource(common.EphemeralStorageRequests, ss, nil) {
+					c.ephemeralStorageRequest = common.IntMiB(value)
+				}
 			}
 		case common.GpuRequest:
 			if common.GetGpuExporterType(range5Min, cluster) == common.KubexGpu {
-				c.gpuRequest = int(value)
-				c.gpuRequestFloat = value
+				if cwp.collectResource(common.GpuRequests, ss, nil) {
+					c.gpuRequest = int(value)
+					c.gpuRequestFloat = value
+				}
 				getKubexGpuSharingStrategy(ss, cluster, c)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.GpuRequests, ss, nil)
 			}
 		case common.GpuLimit:
 			if common.GetGpuExporterType(range5Min, cluster) == common.KubexGpu {
-				c.gpuLimit = int(value)
-				c.gpuLimitFloat = value
+				if cwp.collectResource(common.GpuLimits, ss, nil) {
+					c.gpuLimit = int(value)
+					c.gpuLimitFloat = value
+				}
 				getKubexGpuSharingStrategy(ss, cluster, c)
-				common.WriteWorkload(cwp, containerWorkloadWriters, common.GpuLimits, ss, nil)
 			}
 		case common.Memory:
 			c.memory = common.IntMiB(value)
 			// skip an extra call to getContainerMetricString
 			addToLabelMap(ss.Metric, c.labelMap, excludeNodeLabel)
 		case common.GpuMemoryTotal:
-			// add the value to the total
-			if c.gpuMemCount == common.UnknownValue {
-				c.gpuMemCount = 0
-				c.gpuMemTotal = 0
+			pod := common.GetValue(ss, common.Pod)
+			if c.gpuMemoryByPod == nil {
+				c.gpuMemoryByPod = make(map[string]gpuMemoryCapacity)
 			}
-			c.gpuMemCount++
-			c.gpuMemTotal += int(value)
+			capacity := c.gpuMemoryByPod[pod]
+			if capacity.source == "" || capacity.source == mh.gpuExporter || mh.gpuExporter == common.KubexGpu {
+				if capacity.source != mh.gpuExporter {
+					capacity = gpuMemoryCapacity{source: mh.gpuExporter}
+				}
+				capacity.total += int(value)
+				c.gpuMemoryByPod[pod] = capacity
+			}
 			// also get the GPU model name && sharing strategy
 			switch common.GetGpuExporterType(range5Min, cluster) {
 			case common.Dcgm:
@@ -218,21 +230,32 @@ func (mh *metricHolder) getContainerMetric(cluster string, result model.Matrix) 
 				concatenateValue(ss, common.GpuModel, &c.gpuModel, nil, nil)
 			}
 		case common.CpuLimit:
-			c.cpuLimit = common.IntMCores(value)
-			common.WriteWorkload(cwp, containerWorkloadWriters, common.CpuLimits, ss, common.MCores[float64])
+			if cwp.collectResource(common.CpuLimits, ss, common.MCores[float64]) {
+				c.cpuLimit = common.IntMCores(value)
+			}
 		case common.CpuRequest:
-			c.cpuRequest = common.IntMCores(value)
-			common.WriteWorkload(cwp, containerWorkloadWriters, common.CpuRequests, ss, common.MCores[float64])
+			if cwp.collectResource(common.CpuRequests, ss, common.MCores[float64]) {
+				c.cpuRequest = common.IntMCores(value)
+			}
 		case common.MemLimit:
-			c.memLimit = common.IntMiB(value)
-			common.WriteWorkload(cwp, containerWorkloadWriters, common.MemoryLimits, ss, common.MiB[float64])
+			if cwp.collectResource(common.MemoryLimits, ss, common.MiB[float64]) {
+				c.memLimit = common.IntMiB(value)
+			}
 		case common.MemRequest:
-			c.memRequest = common.IntMiB(value)
-			common.WriteWorkload(cwp, containerWorkloadWriters, common.CpuRequests, ss, common.MCores[float64])
+			if cwp.collectResource(common.MemoryRequests, ss, common.MiB[float64]) {
+				c.memRequest = common.IntMiB(value)
+			}
 		case restarts:
 			c.restarts += int(value)
 		case powerSt:
-			c.powerState = powerState(value)
+			if len(ss.Values) > 0 {
+				last := ss.Values[len(ss.Values)-1]
+				state := powerState(value)
+				if c.powerState == common.UnknownValue || last.Timestamp > c.powerSampleTime ||
+					(last.Timestamp == c.powerSampleTime && state > c.powerState) {
+					c.powerState, c.powerSampleTime = state, last.Timestamp
+				}
+			}
 		case runtime:
 			var lang string
 			if lang, ok = common.GetLabelValue(ss, common.TelemetrySdkLanguage); ok {
@@ -279,6 +302,11 @@ func (mh *metricHolder) getContainerMetric(cluster string, result model.Matrix) 
 			}
 		}
 	}
+}
+
+type gpuMemoryCapacity struct {
+	source string
+	total  int
 }
 
 func getKubexGpuSharingStrategy(ss *model.SampleStream, cluster string, c *container) {
@@ -489,18 +517,18 @@ var (
 	hpaTargets     = []string{common.Deployment, common.StatefulSet, common.ReplicaSet, common.ReplicationController, common.Rollout, common.DeploymentConfig}
 )
 
-func makeHpaWorkload() [][]model.SamplePair {
-	return make([][]model.SamplePair, common.Params.Collection.HistoryInt)
-}
-
 func newHpa(obj *k8sObject, name, metricName, metricTargetType string, metricTargetValue float64) *hpa {
+	var targetMetrics []*hpaTargetMetric
+	if metricName != common.Empty || metricTargetType != common.Empty || metricTargetValue != common.UnknownValueFloat {
+		targetMetrics = []*hpaTargetMetric{{Name: metricName, Type: metricTargetType, Value: metricTargetValue}}
+	}
 	h := &hpa{
 		obj:               obj,
 		name:              name,
 		metricName:        metricName,
 		metricTargetType:  metricTargetType,
 		metricTargetValue: metricTargetValue,
-		targetMetrics:     []*hpaTargetMetric{{Name: metricName, Type: metricTargetType, Value: metricTargetValue}},
+		targetMetrics:     targetMetrics,
 		labels:            make(map[string]string),
 	}
 	if obj != nil {
@@ -535,8 +563,11 @@ func (h *hpa) addHpa(cluster, nsName, hpaValue string) {
 func (h *hpa) merge(metricName, metricTargetType string, metricTargetValue float64) {
 	var f bool
 	for _, tm := range h.targetMetrics {
-		if f = tm.Name == metricName; f {
-			break
+		if tm.Name == metricName && tm.Type == metricTargetType && tm.Value == metricTargetValue {
+			return
+		}
+		if tm.Name == metricName {
+			f = true
 		}
 	}
 	h.targetMetrics = append(h.targetMetrics, &hpaTargetMetric{Name: metricName, Type: metricTargetType, Value: metricTargetValue})
@@ -561,7 +592,7 @@ func findHpa(cluster, nsName, hpaName string) (h *hpa, ok bool) {
 func (th *typeHolder) getHpa(cluster string, result model.Matrix) {
 	for _, ss := range result {
 		hpaLabel := th.getTypeLabelName()
-		nsName, ns, values, ok := getNamespaceAndValues([]string{strKind, strName, hpaLabel, metricNameLabel, metricTargetTypeLabel}, cluster, ss)
+		nsName, _, values, ok := getNamespaceAndValues([]string{strKind, strName, hpaLabel, metricNameLabel, metricTargetTypeLabel}, common.Empty, ss)
 		if !ok {
 			continue
 		}
@@ -569,9 +600,11 @@ func (th *typeHolder) getHpa(cluster string, result model.Matrix) {
 		name := values[strName]
 		oid := &objectId{kind: kind, name: name}
 		var obj *k8sObject
-		if obj, ok = ns.objects[oid.Key(nsName)]; !ok {
+		if ns := namespaces[cluster][nsName]; ns != nil {
+			obj = ns.objects[oid.Key(nsName)]
+		}
+		if obj == nil {
 			common.LogCluster(1, common.Warn, common.ClusterFormat+" failed to find HPA scale target reference of kind %s and name %s in namespace %s", cluster, true, cluster, kind, name, nsName)
-			continue
 		}
 		metricTargetValue := common.LastValue(ss)
 		// some custom HPA metrics coming from keda or Dynatrace may have commas and/or double quotes
@@ -590,7 +623,7 @@ func (th *typeHolder) getHpa(cluster string, result model.Matrix) {
 
 func (th *typeHolder) getHpaMetricString(cluster string, result model.Matrix) {
 	for _, ss := range result {
-		nsName, ns, hpaValue, ok := getNamespaceAndValue(th, cluster, ss)
+		nsName, _, hpaValue, ok := getNamespaceAndValue(th, common.Empty, ss)
 		if !ok {
 			continue
 		}
@@ -598,16 +631,17 @@ func (th *typeHolder) getHpaMetricString(cluster string, result model.Matrix) {
 		h, ok = findHpa(cluster, nsName, hpaValue)
 		if !ok {
 			// try to guess the HPA target, assuming the HPA will have the same name as the target
-			oid := &objectId{name: hpaValue}
-			for _, trg := range hpaTargets {
-				oid.kind = trg
-				var obj *k8sObject
-				if obj, ok = ns.objects[oid.Key(nsName)]; ok {
-					h = newHpa(obj, hpaValue, common.Empty, common.Empty, common.UnknownValueFloat)
-					break
+			if ns := namespaces[cluster][nsName]; ns != nil {
+				oid := &objectId{name: hpaValue}
+				for _, trg := range hpaTargets {
+					oid.kind = trg
+					if obj := ns.objects[oid.Key(nsName)]; obj != nil {
+						h = newHpa(obj, hpaValue, common.Empty, common.Empty, common.UnknownValueFloat)
+						break
+					}
 				}
 			}
-			if !ok {
+			if h == nil {
 				// no luck finding target
 				h = newHpa(nil, hpaValue, common.Empty, common.Empty, common.UnknownValueFloat)
 			}
@@ -765,7 +799,7 @@ func (hwq *hpaWorkloadQuery) getWorkload(hmh *hpaMetricHolder, labelFilter strin
 		for _, cluster := range hMap {
 			for _, ns := range cluster {
 				for _, h := range ns {
-					h.workload = makeHpaWorkload()
+					h.workload = nil
 				}
 			}
 		}
@@ -781,72 +815,50 @@ func (hwq *hpaWorkloadQuery) getWorkload(hmh *hpaMetricHolder, labelFilter strin
 	swmh := common.NewWorkloadMetricHolder(mn...)
 	xwmh := common.NewWorkloadMetricHolder(mn...).OverrideFileName(xfn...)
 	wmhs := map[bool]*common.WorkloadMetricHolder{true: swmh, false: xwmh}
-	l := len(wmhs)
 	q := append([]string{hwq.queryContext}, hwq.querySubject...)
-	query := hmh.query(q...) + labelFilter
-	var foundValues map[string]bool
-	for historyInterval := 0; historyInterval < common.Params.Collection.HistoryInt; historyInterval++ {
-		range5Min := common.TimeRangeForInterval(time.Duration(historyInterval))
-		if crm, _, err := common.CollectMetric(2, query, range5Min); err != nil {
-			common.LogErrorWithLevel(1, common.Warn, err, common.QueryFormat, swmh.GetMetricName(), query)
-		} else {
-			foundValues = make(map[string]bool)
-			for cluster, result := range crm {
-				for _, ss := range result.Matrix {
-					if nsName, _, hpaValue, ok := getNamespaceAndValue(hmh.typeHolder, cluster, ss); ok {
-						var h *hpa
-						if h, ok = findHpa(cluster, nsName, hpaValue); ok {
-							h.workload[historyInterval] = append(h.workload[historyInterval], ss.Values...)
-							if len(ss.Values) > 0 {
-								foundValues[cluster] = true
-							}
+	query := fmt.Sprintf("max by (%s,%s) (%s%s)", common.Namespace, hmh.typeHolder.getTypeLabelName(), hmh.query(q...), labelFilter)
+	_, _ = common.CollectAndProcessMetric(query, common.TimeRange(), func(cluster string, result model.Matrix) {
+		for _, ss := range result {
+			if nsName, _, hpaValue, ok := getNamespaceAndValue(hmh.typeHolder, common.Empty, ss); ok {
+				if h, ok := findHpa(cluster, nsName, hpaValue); ok {
+					h.workload = append(h.workload, ss.Values...)
+				}
+			}
+		}
+	})
+	for isClassified, hMap := range hpaMaps {
+		wmh := wmhs[isClassified]
+		for clName, cluster := range hMap {
+			var file *os.File
+			for nsName, ns := range cluster {
+				for hpaName, h := range ns {
+					if len(h.workload) == 0 {
+						continue
+					}
+					if file == nil {
+						file = common.InitWorkloadFile(clName, wmh.GetFileName(), hpaWorkloadEntityTypes[isClassified], csvHeaderFormat, wmh.GetMetricName())
+						if file == nil {
+							break
+						}
+					}
+					var fieldSet [][]string
+					if isClassified {
+						for cName := range h.obj.containers {
+							fieldSet = append(fieldSet, []string{nsName, h.obj.name, getOwnerKindValue(h.obj.kind), cName, hpaName})
+						}
+					} else {
+						fieldSet = append(fieldSet, []string{nsName, common.Empty, common.Empty, common.Empty, hpaName})
+					}
+					for _, fields := range fieldSet {
+						if err := common.WriteValues(file, clName, common.JoinComma(fields...), h.workload, nil); err != nil {
+							common.LogError(err, common.ClusterFileFormat, clName, wmh.GetFileName())
 						}
 					}
 				}
 			}
-		}
-	}
-	if len(foundValues) == 0 {
-		return
-	}
-	clusterFiles := make(map[string]map[bool]*os.File)
-	for historyInterval := 0; historyInterval < common.Params.Collection.HistoryInt; historyInterval++ {
-		for isClassified, hMap := range hpaMaps {
-			for clName, cluster := range hMap {
-				if !foundValues[clName] {
-					continue
-				}
-				if clusterFiles[clName] == nil {
-					clusterFiles[clName] = make(map[bool]*os.File, l)
-				}
-				wmh := wmhs[isClassified]
-				clusterFiles[clName][isClassified] = common.InitWorkloadFile(clName, wmh.GetFileName(), hpaWorkloadEntityTypes[isClassified], csvHeaderFormat, wmh.GetMetricName())
-				for nsName, ns := range cluster {
-					for hpaName, h := range ns {
-						var fieldSet [][]string
-						if isClassified {
-							for cName := range h.obj.containers {
-								fieldSet = append(fieldSet, []string{nsName, h.obj.name, getOwnerKindValue(h.obj.kind), cName, hpaName})
-							}
-						} else {
-							fieldSet = append(fieldSet, []string{nsName, common.Empty, common.Empty, common.Empty, hpaName})
-						}
-						for _, fields := range fieldSet {
-							if err := common.WriteValues(clusterFiles[clName][isClassified], clName, common.JoinComma(fields...), h.workload[historyInterval], nil); err != nil {
-								common.LogError(err, common.ClusterFileFormat, clName, wmhs[isClassified].GetFileName())
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	// close the workload files
-	for cluster, files := range clusterFiles {
-		for isClassified, file := range files {
 			if file != nil {
 				if err := file.Close(); err != nil {
-					common.LogError(err, common.ClusterFileFormat, cluster, wmhs[isClassified].GetFileName())
+					common.LogError(err, common.ClusterFileFormat, clName, wmh.GetFileName())
 				}
 			}
 		}
@@ -879,20 +891,63 @@ func (cwp *containerWorkloadProducer) GetRowPrefixes() (rps []string) {
 	return
 }
 
-func (cwp *containerWorkloadProducer) ShouldWrite(metric string) bool {
-	if cwp.c == nil {
-		return true
+func (cwp *containerWorkloadProducer) ShouldWrite(string) bool {
+	return true
+}
+
+type resourceWorkload struct {
+	values  map[model.Time]model.SampleValue
+	latest  model.SamplePair
+	convert common.ConvFunc[float64]
+}
+
+func (cwp *containerWorkloadProducer) collectResource(metric *common.WorkloadMetricHolder, stream *model.SampleStream, convert common.ConvFunc[float64]) bool {
+	if len(stream.Values) == 0 {
+		return false
 	}
-	var f bool
-	var w map[*container]bool
-	if w, f = written[metric]; f {
-		f = w[cwp.c]
-	} else {
-		w = make(map[*container]bool)
-		written[metric] = w
+	c := cwp.c
+	if c.resources == nil {
+		c.resources = make(map[*common.WorkloadMetricHolder]*resourceWorkload)
 	}
-	w[cwp.c] = true
-	return !f
+	workload := c.resources[metric]
+	if workload == nil {
+		workload = &resourceWorkload{values: make(map[model.Time]model.SampleValue), convert: convert}
+		c.resources[metric] = workload
+	}
+	// During a rollout, keep the largest configured value at each timestamp.
+	last := stream.Values[len(stream.Values)-1]
+	useForAttribute := len(workload.values) == 0 || last.Timestamp > workload.latest.Timestamp ||
+		(last.Timestamp == workload.latest.Timestamp && last.Value > workload.latest.Value)
+	for _, sample := range stream.Values {
+		if previous, exists := workload.values[sample.Timestamp]; !exists || sample.Value > previous {
+			workload.values[sample.Timestamp] = sample.Value
+		}
+	}
+	if useForAttribute {
+		workload.latest = last
+	}
+	return useForAttribute
+}
+
+func writeResourceWorkloads() {
+	for cluster, clusterNamespaces := range namespaces {
+		for namespaceName, ns := range clusterNamespaces {
+			for _, owner := range ns.objects {
+				for _, c := range owner.containers {
+					producer := &containerWorkloadProducer{cluster: cluster, nsName: namespaceName, obj: owner, c: c}
+					for metric, workload := range c.resources {
+						stream := &model.SampleStream{Values: make([]model.SamplePair, 0, len(workload.values))}
+						for timestamp, value := range workload.values {
+							stream.Values = append(stream.Values, model.SamplePair{Timestamp: timestamp, Value: value})
+						}
+						sort.Slice(stream.Values, func(i, j int) bool { return stream.Values[i].Timestamp < stream.Values[j].Timestamp })
+						common.WriteWorkload(producer, containerWorkloadWriters, metric, stream, workload.convert)
+					}
+					c.resources = nil
+				}
+			}
+		}
+	}
 }
 
 func (cwp *containerWorkloadProducer) getRowPrefix(cName string) string {

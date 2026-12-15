@@ -9,6 +9,39 @@ import (
 	"testing"
 )
 
+func TestClusterLabelsDoNotRewriteQuotedRegexBraces(t *testing.T) {
+	filter := labelFilter{labels: `cluster="prod"`}
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{
+			query: `label_replace(mapi_machine_set_status_replicas{}, "name_prefix", "$1", "name", "^(.{0,58}).*")`,
+			want:  `label_replace(mapi_machine_set_status_replicas{cluster="prod"}, "name_prefix", "$1", "name", "^(.{0,58}).*")`,
+		},
+		{
+			query: `irate(node_network_receive_bytes_total` + NetworkDeviceSelector + `[5m])`,
+			want:  `irate(node_network_receive_bytes_total` + strings.TrimSuffix(NetworkDeviceSelector, "}") + `,cluster="prod"}[5m])`,
+		},
+	} {
+		withPlaceholders, err := getClusterLabelsEmbedder(tc.query).embedClusterLabels(tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := filter.replacePlaceholders(withPlaceholders); got != tc.want {
+			t.Fatalf("query = %s, want %s", got, tc.want)
+		}
+	}
+}
+
+func TestIntMCoresRoundsToNearestMillicore(t *testing.T) {
+	for cores, want := range map[float64]int{1.001: 1001, 4.5009999999999994: 4501, 0.7999999999999999: 800} {
+		if got := IntMCores(cores); got != want {
+			t.Errorf("IntMCores(%v) = %d, want %d", cores, got, want)
+		}
+	}
+}
+
 func TestDcgmExporterLabelReplacePromQL(t *testing.T) {
 	promtool, err := exec.LookPath("promtool")
 	if err != nil {

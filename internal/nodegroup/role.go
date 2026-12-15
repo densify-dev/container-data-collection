@@ -3,6 +3,7 @@ package nodegroup
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
@@ -62,7 +63,12 @@ var roleEng *roleEngine
 
 func ensureRoleEngine() *roleEngine {
 	if roleEng == nil {
-		configuredRoles := strings.Split(common.Params.Collection.RoleList, common.Comma)
+		var configuredRoles []string
+		for _, role := range strings.Split(common.Params.Collection.RoleList, common.Comma) {
+			if role = strings.TrimSpace(role); role != "" {
+				configuredRoles = append(configuredRoles, role)
+			}
+		}
 		if len(configuredRoles) > 0 {
 			configuredRolesMap := make(map[string]bool, len(configuredRoles))
 			for _, role := range configuredRoles {
@@ -110,22 +116,18 @@ func detectRoles(cluster string, result model.Matrix) {
 
 func buildCoreQuery(roleValues []string) string {
 	var sb strings.Builder
-	prevRoles := roleValues[0]
-	op := common.ExactEqual
-	sb.WriteString(subRoleQuery(op, prevRoles))
-	for i := 1; i < len(roleValues); i++ {
-		if i > 1 {
-			op = common.RegexMatch
-		}
-		sb.WriteString(roleQueryClause(common.ExactEqual, roleValues[i], op, prevRoles))
-		prevRoles += common.Or + roleValues[i]
+	sb.WriteString(subRoleQuery(common.ExactEqual, roleValues[0]))
+	prevRoles := regexp.QuoteMeta(roleValues[0])
+	for _, role := range roleValues[1:] {
+		sb.WriteString(roleQueryClause(common.ExactEqual, role, common.RegexMatch, prevRoles))
+		prevRoles += common.Or + regexp.QuoteMeta(role)
 	}
-	sb.WriteString(roleQueryClause(common.NotRegexMatch, prevRoles, op, prevRoles))
-	return sb.String()
+	sb.WriteString(roleQueryClause(common.NotRegexMatch, prevRoles, common.RegexMatch, prevRoles))
+	return "max by (node, role) (" + sb.String() + ")"
 }
 
 func subRoleQuery(op, value string) string {
-	return fmt.Sprintf(byRoleQueryFmt, NodeRoleMetric, common.Role, op, value)
+	return fmt.Sprintf(byRoleQueryFmt, NodeRoleMetric, common.Role, op, strings.ReplaceAll(value, `\`, `\\`))
 }
 
 func roleQueryClause(roleOp, role, prevRolesOp, prevRoles string) string {
