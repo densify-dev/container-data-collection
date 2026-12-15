@@ -62,7 +62,7 @@ func writeConf(name string, cluster map[string]*namespace) {
 				if count := len(c.gpuMemoryByPod); count > 0 {
 					gpuMemTotal = 0
 					for _, capacity := range c.gpuMemoryByPod {
-						gpuMemTotal += capacity.total
+						gpuMemTotal += capacity.byTime[capacity.latest]
 					}
 					gpuMemTotal /= count
 				}

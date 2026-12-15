@@ -41,9 +41,13 @@ func setValueIfUnknown(what *int, value float64) {
 type metricHolder struct {
 	name      string
 	labelName model.LabelName
+	wrapper   *QueryWrapper
 }
 
 func (mh *metricHolder) getNodeMetric(cluster string, result model.Matrix) {
+	if !mh.wrapper.MatchesCluster(cluster) {
+		return
+	}
 	if result.Len() > 0 {
 		switch mh.name {
 		case common.Capacity, common.Allocatable, common.Limits, common.Requests:

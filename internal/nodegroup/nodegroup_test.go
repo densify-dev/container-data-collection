@@ -35,9 +35,14 @@ func TestCpuUtilizationWeightsCoresAcrossReportingNodes(t *testing.T) {
 		add("kube_node_labels", fmt.Sprintf(`node=%q,label_pool="workers"`, name), "1 1 1")
 		for cpu := range cores {
 			identity := fmt.Sprintf(`instance=%q,cpu="%d"`, ip+":9100", cpu)
-			add("node_cpu_seconds_total", identity+`,mode="idle"`, "0 20 40")
+			add("node_cpu_seconds_total", identity+`,job="a",mode="idle"`, "0 20 40")
 			if index < 2 {
-				add("node_cpu_seconds_total", identity+`,mode="user"`, []string{"0 20 40", "0 0 0"}[index])
+				add("node_cpu_seconds_total", identity+`,job="a",mode="user"`, []string{"0 20 40", "0 0 0"}[index])
+			}
+			// Duplicate scrape job on node0 must not double its weight in group/cluster aggregates.
+			if index == 0 {
+				add("node_cpu_seconds_total", identity+`,job="b",mode="idle"`, "0 20 40")
+				add("node_cpu_seconds_total", identity+`,job="b",mode="user"`, "0 20 40")
 			}
 		}
 	}

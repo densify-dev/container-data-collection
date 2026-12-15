@@ -76,6 +76,37 @@ func TestNodeLabelsExcludeOnlyScrapeLabels(t *testing.T) {
 	}
 }
 
+func TestQueryWrapperRoutesOnlyToMatchingClusters(t *testing.T) {
+	oldIndicators := common.NodeExporterIndicators
+	common.NodeExporterIndicators = map[string][]string{
+		common.HasNodeLabel:          {"labeled-cluster"},
+		common.HasInstanceLabelPodIp: {"podip-cluster"},
+	}
+	t.Cleanup(func() { common.NodeExporterIndicators = oldIndicators })
+
+	var wrappers []*QueryWrapper
+	qws := GetQueryWrappers(&wrappers, queryWrappersMap)
+	if len(qws) != 2 {
+		t.Fatalf("expected 2 wrappers, got %d", len(qws))
+	}
+	nodeLabeled, podIP := qws[0], qws[1]
+	if !nodeLabeled.MatchesCluster("labeled-cluster") || nodeLabeled.MatchesCluster("podip-cluster") {
+		t.Fatalf("HasNodeLabel wrapper routed unexpectedly: labeled=%v podip=%v",
+			nodeLabeled.MatchesCluster("labeled-cluster"), nodeLabeled.MatchesCluster("podip-cluster"))
+	}
+	if !podIP.MatchesCluster("podip-cluster") || podIP.MatchesCluster("labeled-cluster") {
+		t.Fatalf("HasInstanceLabelPodIp wrapper routed unexpectedly: podip=%v labeled=%v",
+			podIP.MatchesCluster("podip-cluster"), podIP.MatchesCluster("labeled-cluster"))
+	}
+	ff := nodeLabeled.FieldsFunc(overrideNodeNameFieldsFunc)
+	if _, ok := ff("podip-cluster", []string{"worker-1"}); ok {
+		t.Fatal("HasNodeLabel FieldsFunc should reject podip-cluster")
+	}
+	if fields, ok := ff("labeled-cluster", []string{"worker-1"}); !ok || fields[0] != "worker-1" {
+		t.Fatalf("HasNodeLabel FieldsFunc rejected labeled-cluster: fields=%v ok=%v", fields, ok)
+	}
+}
+
 func TestGpuCountsKeepReplicaFactorsSeparateFromAllocatable(t *testing.T) {
 	for _, test := range []struct {
 		name     string

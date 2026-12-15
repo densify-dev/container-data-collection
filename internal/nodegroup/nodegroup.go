@@ -408,6 +408,9 @@ func Metrics() {
 
 		if common.HasNodeExporter(range5Min) {
 			for _, qw := range qws {
+				if !qw.MatchesCluster(cluster) {
+					continue
+				}
 				query = node.AggregateCpuUtilizationQuery(string(qw.ExporterLabel()), qw.Query.Wrap)
 				getWorkload(common.CpuUtilization, query, nodeGroupLabels, ccqa)
 

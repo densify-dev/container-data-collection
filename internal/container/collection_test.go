@@ -148,3 +148,103 @@ func TestOrphanHpaAttributesHaveTargetsAndMatchTheHeader(t *testing.T) {
 		t.Fatalf("expected no placeholder target metrics for label-only HPA, got %+v", labelOnly)
 	}
 }
+
+func TestContainerPowerStateSeparatesPodIncarnationsByUid(t *testing.T) {
+	promtool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is required for PromQL evaluation")
+	}
+	stsq := containerPowerStateQuery(5)
+	reqQuery := fmt.Sprintf(`max(kube_pod_container_resource_requests{resource="cpu"} unless on (namespace,pod,container) (%s == 0)) by (pod,namespace,container,resource)`, stsq)
+	fixture := fmt.Sprintf(`
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_container_info{namespace="ns",pod="db-0",uid="old",container="app",job="ksm-a"}'
+        values: '1 1 1 1 _ _'
+      - series: 'kube_pod_container_status_terminated{namespace="ns",pod="db-0",uid="old",container="app",job="ksm-a"}'
+        values: '1 1 1 1 _ _'
+      - series: 'kube_pod_container_info{namespace="ns",pod="db-0",uid="new",container="app",job="ksm-a"}'
+        values: '_ _ _ _ 1 1'
+      - series: 'kube_pod_container_status_terminated{namespace="ns",pod="db-0",uid="new",container="app",job="ksm-a"}'
+        values: '_ _ _ _ 0 0'
+      - series: 'kube_pod_container_resource_requests{namespace="ns",pod="db-0",uid="new",container="app",resource="cpu",job="ksm-a"}'
+        values: '_ _ _ _ 0.5 0.5'
+      - series: 'kube_pod_container_info{namespace="ns",pod="done-0",uid="job1",container="app",job="ksm-a"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_info{namespace="ns",pod="done-0",uid="job1",container="app",job="ksm-b"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_status_terminated{namespace="ns",pod="done-0",uid="job1",container="app",job="ksm-a"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_status_terminated{namespace="ns",pod="done-0",uid="job1",container="app",job="ksm-b"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_resource_requests{namespace="ns",pod="done-0",uid="job1",container="app",resource="cpu",job="ksm-a"}'
+        values: '0.25 0.25 0.25 0.25 0.25 0.25'
+      - series: 'kube_pod_container_resource_requests{namespace="ns",pod="done-0",uid="job1",container="app",resource="cpu",job="ksm-b"}'
+        values: '0.25 0.25 0.25 0.25 0.25 0.25'
+    promql_expr_test:
+      - expr: %s
+        eval_time: 5m
+        exp_samples:
+          - {labels: '{namespace="ns",pod="db-0",container="app"}', value: 1}
+          - {labels: '{namespace="ns",pod="done-0",container="app"}', value: 0}
+      - expr: %s
+        eval_time: 5m
+        exp_samples:
+          - {labels: '{namespace="ns",pod="db-0",container="app",resource="cpu"}', value: 0.5}
+`, stsq, reqQuery)
+	path := filepath.Join(t.TempDir(), "powerstate.yaml")
+	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(promtool, "test", "rules", path).CombinedOutput(); err != nil {
+		t.Fatalf("promtool: %v\n%s", err, output)
+	}
+}
+
+func TestGpuMemoryCapacityDoesNotSumSequentialAllocations(t *testing.T) {
+	isolateOwnerships(t)
+	const cluster, nsName, podName, containerName = "cluster", "ns", "trainer-0", "app"
+	owner := &k8sObject{
+		objectId:   &objectId{kind: common.StatefulSet, name: "trainer"},
+		containers: map[string]*container{containerName: {}},
+	}
+	namespaces[cluster] = map[string]*namespace{
+		nsName: {objects: map[string]*k8sObject{owner.Key(nsName): owner}},
+	}
+	ownerships[cluster] = map[string]*ownership{
+		(&objectId{kind: common.Pod, name: podName}).Key(nsName): newOwnership(common.StatefulSet, "trainer"),
+	}
+	mh := &metricHolder{metric: common.GpuMemoryTotal, gpuExporter: common.Dcgm}
+	mh.getContainerMetric(cluster, model.Matrix{
+		{
+			Metric: model.Metric{common.Namespace: nsName, common.Pod: podName, common.Container: containerName, common.Node: "node-1"},
+			Values: []model.SamplePair{{Timestamp: 1, Value: 81920}, {Timestamp: 2, Value: 81920}},
+		},
+		{
+			Metric: model.Metric{common.Namespace: nsName, common.Pod: podName, common.Container: containerName, common.Node: "node-2"},
+			Values: []model.SamplePair{{Timestamp: 3, Value: 81920}, {Timestamp: 4, Value: 81920}},
+		},
+	})
+	c := owner.containers[containerName]
+	cap := c.gpuMemoryByPod[podName]
+	if cap == nil || cap.byTime[cap.latest] != 81920 {
+		t.Fatalf("rescheduled StatefulSet pod capacity = %+v, want 81920 at latest timestamp", cap)
+	}
+	// Concurrent second GPU model on the same latest timestamp is summed, and Kubex overrides DCGM.
+	mh.gpuExporter = common.KubexGpu
+	mh.getContainerMetric(cluster, model.Matrix{
+		{
+			Metric: model.Metric{common.Namespace: nsName, common.Pod: podName, common.Container: containerName, common.Node: "node-2", model.LabelName(common.GpuModel): "A100"},
+			Values: []model.SamplePair{{Timestamp: 4, Value: 40960}},
+		},
+		{
+			Metric: model.Metric{common.Namespace: nsName, common.Pod: podName, common.Container: containerName, common.Node: "node-2", model.LabelName(common.GpuModel): "H100"},
+			Values: []model.SamplePair{{Timestamp: 4, Value: 81920}},
+		},
+	})
+	cap = c.gpuMemoryByPod[podName]
+	if cap == nil || cap.source != common.KubexGpu || cap.byTime[cap.latest] != 122880 {
+		t.Fatalf("Kubex concurrent capacity = %+v, want 122880", cap)
+	}
+}

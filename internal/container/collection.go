@@ -208,17 +208,24 @@ func (mh *metricHolder) getContainerMetric(cluster string, result model.Matrix) 
 			// skip an extra call to getContainerMetricString
 			addToLabelMap(ss.Metric, c.labelMap, excludeNodeLabel)
 		case common.GpuMemoryTotal:
-			pod := common.GetValue(ss, common.Pod)
-			if c.gpuMemoryByPod == nil {
-				c.gpuMemoryByPod = make(map[string]gpuMemoryCapacity)
-			}
-			capacity := c.gpuMemoryByPod[pod]
-			if capacity.source == "" || capacity.source == mh.gpuExporter || mh.gpuExporter == common.KubexGpu {
-				if capacity.source != mh.gpuExporter {
-					capacity = gpuMemoryCapacity{source: mh.gpuExporter}
+			if len(ss.Values) > 0 {
+				pod := common.GetValue(ss, common.Pod)
+				if c.gpuMemoryByPod == nil {
+					c.gpuMemoryByPod = make(map[string]*gpuMemoryCapacity)
 				}
-				capacity.total += int(value)
-				c.gpuMemoryByPod[pod] = capacity
+				capacity := c.gpuMemoryByPod[pod]
+				if capacity == nil || (capacity.source != mh.gpuExporter && mh.gpuExporter == common.KubexGpu) {
+					capacity = &gpuMemoryCapacity{source: mh.gpuExporter, byTime: make(map[model.Time]int)}
+					c.gpuMemoryByPod[pod] = capacity
+				}
+				if capacity.source == mh.gpuExporter {
+					for _, sample := range ss.Values {
+						capacity.byTime[sample.Timestamp] += int(sample.Value)
+						if sample.Timestamp > capacity.latest {
+							capacity.latest = sample.Timestamp
+						}
+					}
+				}
 			}
 			// also get the GPU model name && sharing strategy
 			switch common.GetGpuExporterType(range5Min, cluster) {
@@ -306,7 +313,8 @@ func (mh *metricHolder) getContainerMetric(cluster string, result model.Matrix) 
 
 type gpuMemoryCapacity struct {
 	source string
-	total  int
+	byTime map[model.Time]int
+	latest model.Time
 }
 
 func getKubexGpuSharingStrategy(ss *model.SampleStream, cluster string, c *container) {

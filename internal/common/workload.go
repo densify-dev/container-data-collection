@@ -280,16 +280,17 @@ func GetWorkloadQueryVariantsFieldConversion(callDepth int, fileName, metricName
 			if result.Len() == 0 {
 				return
 			}
-			file, initialized := clusterFiles[cluster]
-			if !initialized {
-				file = InitWorkloadFile(cluster, fileName, entityKind, csvHeaderFormat, metricName)
-				clusterFiles[cluster] = file
-			}
-			if file != nil {
-				fp := &FieldProvider{Cluster: cluster, MetricFields: processor.MetricFields, ConvF: processor.FF, QProv: prov}
-				if err := writeWorkload(file, cluster, result, fp); err != nil {
-					LogError(err, ClusterFileFormat, cluster, fileName)
+			getFile := func() *os.File {
+				file, initialized := clusterFiles[cluster]
+				if !initialized {
+					file = InitWorkloadFile(cluster, fileName, entityKind, csvHeaderFormat, metricName)
+					clusterFiles[cluster] = file
 				}
+				return file
+			}
+			fp := &FieldProvider{Cluster: cluster, MetricFields: processor.MetricFields, ConvF: processor.FF, QProv: prov}
+			if err := writeWorkload(getFile, cluster, result, fp); err != nil {
+				LogError(err, ClusterFileFormat, cluster, fileName)
 			}
 		})
 	}
@@ -325,9 +326,25 @@ func InitWorkloadFile(cluster, fileName, entityKind, csvHeaderFormat, metricName
 	return workloadWrite
 }
 
-func writeWorkload(file io.Writer, clusterName string, result model.Matrix, fp *FieldProvider) error {
+func hasValidValue(values []model.SamplePair) bool {
+	for i := range values {
+		if IsValidValue(&values[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeWorkload(getFile func() *os.File, clusterName string, result model.Matrix, fp *FieldProvider) error {
 	for _, ss := range result {
+		if !hasValidValue(ss.Values) {
+			continue
+		}
 		if f, ok := fp.Fields(ss.Metric); ok {
+			file := getFile()
+			if file == nil {
+				return nil
+			}
 			if err := WriteValues(file, clusterName, f, ss.Values, fp.QProv); err != nil {
 				return err
 			}

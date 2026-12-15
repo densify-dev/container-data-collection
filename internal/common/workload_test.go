@@ -8,8 +8,65 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/common/model"
 	"gopkg.in/yaml.v3"
 )
+
+func TestWriteWorkloadSkipsHeaderOnlyFileWhenFieldsDoNotMatch(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const cluster, fileName, entityKind = "podip-cluster", "cpu_utilization", NodeEntityKind
+	path := GetFileName(cluster, entityKind, fileName)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	csvHeader, ok := GetCsvHeaderFormat(entityKind, Metric)
+	if !ok {
+		t.Fatal("missing node CSV header format")
+	}
+
+	// First variant (HasNodeLabel) returns a series without the required "node" label.
+	var firstFile *os.File
+	fpMissingNode := &FieldProvider{Cluster: cluster, MetricFields: []model.LabelName{Node}}
+	err := writeWorkload(func() *os.File {
+		if firstFile == nil {
+			firstFile = InitWorkloadFile(cluster, fileName, entityKind, csvHeader, "CpuUtilization")
+		}
+		return firstFile
+	}, cluster, model.Matrix{{
+		Metric: model.Metric{},
+		Values: []model.SamplePair{{Timestamp: 1000, Value: 50}},
+	}}, fpMissingNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstFile != nil {
+		_ = firstFile.Close()
+		t.Fatal("header-only file should not have been created when no series matched required fields")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected no file at %s, stat err = %v", path, err)
+	}
+
+	// Second variant (HasInstanceLabelPodIp) returns valid mapped rows and succeeds.
+	var secondFile *os.File
+	fpMapped := &FieldProvider{Cluster: cluster, MetricFields: []model.LabelName{Node}}
+	err = writeWorkload(func() *os.File {
+		if secondFile == nil {
+			secondFile = InitWorkloadFile(cluster, fileName, entityKind, csvHeader, "CpuUtilization")
+		}
+		return secondFile
+	}, cluster, model.Matrix{{
+		Metric: model.Metric{Node: "worker-1"},
+		Values: []model.SamplePair{{Timestamp: 1000, Value: 42}},
+	}}, fpMapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondFile == nil {
+		t.Fatal("expected valid mapped variant to create workload CSV")
+	}
+	_ = secondFile.Close()
+}
 
 func TestConditionalQueriesSingleLine(t *testing.T) {
 	for unified, queries := range conditionalQueries {

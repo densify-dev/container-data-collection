@@ -163,7 +163,7 @@ type container struct {
 	powerState                     powerState
 	powerSampleTime                model.Time
 	resources                      map[*common.WorkloadMetricHolder]*resourceWorkload
-	gpuMemoryByPod                 map[string]gpuMemoryCapacity
+	gpuMemoryByPod                 map[string]*gpuMemoryCapacity
 	containerType                  containerType
 	name                           string
 	gpuModel, gpuSharingStrategy   string
@@ -483,6 +483,15 @@ var range5Min *v1.Range
 
 const daemonSetSizeQuery = `max by (namespace,daemonset) (kube_daemonset_status_current_number_scheduled{}) or max by (namespace,daemonset) (kube_daemonset_status_number_available{})`
 
+func containerPowerStateQuery(sampleRate uint64) string {
+	const byUid = "namespace,pod,uid,container"
+	regular := fmt.Sprintf(`max by (%s) (sum_over_time(kube_pod_container_info{}[%dm])) - max by (%s) (sum_over_time(kube_pod_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_container_info{}[%dm])/100000)`,
+		byUid, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
+	sidecar := fmt.Sprintf(`max by (%s) (sum_over_time(kube_pod_init_container_info{restart_policy="Always"}[%dm])) - max by (%s) (sum_over_time(kube_pod_init_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_init_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_init_container_info{}[%dm])/100000)`,
+		byUid, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
+	return fmt.Sprintf(`max by (namespace,pod,container) (sgn(%s or %s))`, regular, sidecar)
+}
+
 // Metrics function to collect data related to containers.
 func Metrics() {
 	var query string
@@ -541,8 +550,7 @@ func Metrics() {
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 	}
 
-	stsq := fmt.Sprintf(`sgn(max(sum_over_time(kube_pod_container_info{}[%dm])) by (namespace,pod,container) - max(sum_over_time(kube_pod_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_container_info{}[%dm])/100000) by (namespace,pod,container) or max(sum_over_time(kube_pod_init_container_info{restart_policy="Always"}[%dm])) by (namespace,pod,container) - max(sum_over_time(kube_pod_init_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_init_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_init_container_info{}[%dm])/100000) by (namespace,pod,container))`,
-		common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate)
+	stsq := containerPowerStateQuery(common.Params.Collection.SampleRate)
 	mh.metric = powerSt
 	query = stsq
 	_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)

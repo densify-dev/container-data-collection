@@ -2,6 +2,7 @@ package node
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
@@ -85,6 +86,8 @@ func Metrics() {
 	mh := &metricHolder{}
 	if common.HasNodeExporter(range5Min) {
 		for _, qw := range GetQueryWrappers(&queryWrappers, queryWrappersMap) {
+			qw.RegisterClusterExclusion()
+			mh.wrapper = qw
 			mh.labelName = qw.MetricField[0]
 			mh.name = common.NetSpeedBytes
 			query = qw.Query.Wrap(`max(node_network_speed_bytes` + common.NetworkDeviceSelector + `) by (node, instance)`)
@@ -93,6 +96,8 @@ func Metrics() {
 			query = qw.Query.Wrap(`max(node_memory_MemTotal_bytes{}) by (node, instance)`)
 			_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getNodeMetric)
 		}
+		mh.wrapper = nil
+		UnregisterQueryWrapperExclusion()
 	}
 
 	mh.labelName = common.Node
@@ -245,42 +250,45 @@ func Metrics() {
 	getWorkingSetMetrics()
 
 	for _, qw = range GetQueryWrappers(&queryWrappers, queryWrappersMap) {
+		qw.RegisterClusterExclusion()
+		fieldsFunc := qw.FieldsFunc(overrideNodeNameFieldsFunc)
 
 		query = CpuUtilizationQuery(qw.ExporterLabel())
 		query = qw.Query.Wrap(query)
-		common.CpuUtilization.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.CpuUtilization.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		getMemoryMetrics(qw)
 
 		query = qw.Query.Wrap(`round(increase(node_vmstat_oom_kill{}[` + common.Params.Collection.SampleRateSt + `m]))`)
-		common.OomKillEvents.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.OomKillEvents.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		query = qw.SumQuery.Wrap(`round(increase(node_cpu_core_throttles_total{}[` + common.Params.Collection.SampleRateSt + `m]))`)
-		common.CpuThrottlingEvents.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.CpuThrottlingEvents.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		query = qw.SumQuery.Wrap(`irate(node_disk_read_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskReadBytes.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.DiskReadBytes.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		query = qw.SumQuery.Wrap(`irate(node_disk_written_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskWriteBytes.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.DiskWriteBytes.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		query = qw.SumQuery.Wrap(`irate(node_disk_read_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_written_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskTotalBytes.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.DiskTotalBytes.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		query = qw.SumQuery.Wrap(`irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskReadOps.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.DiskReadOps.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		query = qw.SumQuery.Wrap(`irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskWriteOps.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.DiskWriteOps.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		query = qw.SumQuery.Wrap(`(irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]))`)
-		common.DiskTotalOps.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+		common.DiskTotalOps.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
 		for metric, networkQuery := range common.NetworkWorkloadQueries() {
-			metric.GetWorkloadFieldsFunc(qw.SumQuery.Wrap(networkQuery), qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+			metric.GetWorkloadFieldsFunc(qw.SumQuery.Wrap(networkQuery), qw.MetricField, fieldsFunc, common.NodeEntityKind)
 		}
 
 	}
+	UnregisterQueryWrapperExclusion()
 }
 
 const (
@@ -396,10 +404,13 @@ func createNode(cluster string, result model.Matrix) {
 
 var queryWrapperKeys = []string{common.HasNodeLabel, common.HasInstanceLabelPodIp, common.HasInstanceLabelOther}
 
+const queryWrapperExclusionName = "exclude-by-node-exporter-wrapper"
+
 type QueryWrapper struct {
 	Query, SumQuery, CountQuery, AvgQuery *common.WorkloadQueryWrapper
 	MetricField                           []model.LabelName
 	ScrapeField                           model.LabelName
+	Indicator                             string
 }
 
 func (qw *QueryWrapper) ExporterLabel() model.LabelName {
@@ -409,15 +420,48 @@ func (qw *QueryWrapper) ExporterLabel() model.LabelName {
 	return qw.MetricField[0]
 }
 
+func (qw *QueryWrapper) MatchesCluster(cluster string) bool {
+	if qw == nil || qw.Indicator == "" {
+		return true
+	}
+	return slices.Contains(common.NodeExporterIndicators[qw.Indicator], cluster)
+}
+
+func (qw *QueryWrapper) FieldsFunc(next common.FieldsFunc) common.FieldsFunc {
+	return func(cluster string, fields []string) ([]string, bool) {
+		if !qw.MatchesCluster(cluster) {
+			return nil, false
+		}
+		if next != nil {
+			return next(cluster, fields)
+		}
+		return fields, true
+	}
+}
+
+func (qw *QueryWrapper) RegisterClusterExclusion() {
+	if qw == nil || qw.Indicator == "" {
+		UnregisterQueryWrapperExclusion()
+		return
+	}
+	common.RegisterClusterQueryExclusion(queryWrapperExclusionName, func(cluster, _ string) bool {
+		return cluster != common.Empty && !qw.MatchesCluster(cluster)
+	})
+}
+
+func UnregisterQueryWrapperExclusion() {
+	common.UnregisterClusterQueryExclusion(queryWrapperExclusionName)
+}
+
 func CpuUtilizationQuery(label model.LabelName) string {
 	busy, cores := cpuUtilizationInputs(string(label))
 	return fmt.Sprintf("%s / on (%s) %s * 100", busy, label, cores)
 }
 
 func cpuUtilizationInputs(labels string) (busy, cores string) {
-	busy = fmt.Sprintf(`sum by (%s) (irate(node_cpu_seconds_total{mode!="idle"}[%sm]))`,
-		labels, common.Params.Collection.SampleRateSt)
-	cores = fmt.Sprintf(`count by (%s) (node_cpu_seconds_total{mode="idle"})`, labels)
+	busy = fmt.Sprintf(`sum by (%s) (max by (%s, cpu, mode) (irate(node_cpu_seconds_total{mode!="idle"}[%sm])))`,
+		labels, labels, common.Params.Collection.SampleRateSt)
+	cores = fmt.Sprintf(`count by (%s) (max by (%s, cpu) (node_cpu_seconds_total{mode="idle"}))`, labels, labels)
 	return
 }
 
@@ -482,6 +526,7 @@ func GetQueryWrappers(qws *[]*QueryWrapper, qwm map[string]*QueryWrapper) []*Que
 			if _, f := common.NodeExporterIndicators[key]; f {
 				var qw *QueryWrapper
 				if qw, f = qwm[key]; f {
+					qw.Indicator = key
 					*qws = append(*qws, qw)
 				}
 			}
@@ -515,10 +560,11 @@ func getMemoryMetrics(qw *QueryWrapper) {
 	var wmhms []map[string]*common.WorkloadMetricHolder
 	wmhms = append(wmhms, makeWmhMap(memBaseQuery, common.MemoryBytes, common.MemoryUtilization, qw.ExporterLabel()))
 	wmhms = append(wmhms, makeWmhMap(GetMemActualQuery(), common.MemoryActualWorkload, common.MemoryActualUtilization, qw.ExporterLabel()))
+	fieldsFunc := qw.FieldsFunc(overrideNodeNameFieldsFunc)
 	for _, wmhm := range wmhms {
 		for baseQuery, wmh := range wmhm {
 			query := qw.Query.Wrap(baseQuery)
-			wmh.GetWorkloadFieldsFunc(query, qw.MetricField, overrideNodeNameFieldsFunc, common.NodeEntityKind)
+			wmh.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 		}
 	}
 }
