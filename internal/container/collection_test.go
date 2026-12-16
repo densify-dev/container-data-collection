@@ -116,17 +116,22 @@ func TestOrphanHpaAttributesHaveTargetsAndMatchTheHeader(t *testing.T) {
 		true: {}, false: {},
 	}
 	t.Cleanup(func() { hpaMaps = oldHpas })
-	target := func(metric string, value model.SampleValue) *model.SampleStream {
+	target := func(metric string, value model.SampleValue, ts model.Time) *model.SampleStream {
 		return &model.SampleStream{
 			Metric: model.Metric{
 				common.Namespace: namespaceName, model.LabelName(hpath.getTypeLabelName()): "orphan",
 				model.LabelName(strKind): "Deployment", model.LabelName(strName): "missing",
 				model.LabelName(metricNameLabel): model.LabelValue(metric), model.LabelName(metricTargetTypeLabel): "utilization",
 			},
-			Values: []model.SamplePair{{Value: value}},
+			Values: []model.SamplePair{{Timestamp: ts, Value: value}},
 		}
 	}
-	hpath.getHpa(cluster, model.Matrix{target("cpu", 70), target("memory", 50), target("cpu", 70)})
+	hpath.getHpa(cluster, model.Matrix{
+		target("cpu", 60, 1000),
+		target("cpu", 70, 2000),
+		target("memory", 50, 2000),
+		target("cpu", 70, 2000),
+	})
 	writeHpaAttrs(cluster, hpaMaps[false][cluster])
 	file, err := os.Open(path)
 	if err != nil {
@@ -182,16 +187,32 @@ tests:
         values: '0.25 0.25 0.25 0.25 0.25 0.25'
       - series: 'kube_pod_container_resource_requests{namespace="ns",pod="done-0",uid="job1",container="app",resource="cpu",job="ksm-b"}'
         values: '0.25 0.25 0.25 0.25 0.25 0.25'
+      - series: 'kube_pod_container_info{namespace="ns",pod="restart-0",uid="u1",container="app",container_id="old",job="ksm-a"}'
+        values: '1 1 1 1 _ _'
+      - series: 'kube_pod_container_info{namespace="ns",pod="restart-0",uid="u1",container="app",container_id="old",job="ksm-b"}'
+        values: '1 1 1 1 _ _'
+      - series: 'kube_pod_container_info{namespace="ns",pod="restart-0",uid="u1",container="app",container_id="new",job="ksm-a"}'
+        values: '_ _ _ _ 1 1'
+      - series: 'kube_pod_container_info{namespace="ns",pod="restart-0",uid="u1",container="app",container_id="new",job="ksm-b"}'
+        values: '_ _ _ _ 1 1'
+      - series: 'kube_pod_container_status_terminated{namespace="ns",pod="restart-0",uid="u1",container="app",job="ksm-a"}'
+        values: '1 1 1 1 0 0'
+      - series: 'kube_pod_container_status_terminated{namespace="ns",pod="restart-0",uid="u1",container="app",job="ksm-b"}'
+        values: '1 1 1 1 0 0'
+      - series: 'kube_pod_container_resource_requests{namespace="ns",pod="restart-0",uid="u1",container="app",resource="cpu",job="ksm-a"}'
+        values: '0.75 0.75 0.75 0.75 0.75 0.75'
     promql_expr_test:
       - expr: %s
         eval_time: 5m
         exp_samples:
           - {labels: '{namespace="ns",pod="db-0",container="app"}', value: 1}
           - {labels: '{namespace="ns",pod="done-0",container="app"}', value: 0}
+          - {labels: '{namespace="ns",pod="restart-0",container="app"}', value: 1}
       - expr: %s
         eval_time: 5m
         exp_samples:
           - {labels: '{namespace="ns",pod="db-0",container="app",resource="cpu"}', value: 0.5}
+          - {labels: '{namespace="ns",pod="restart-0",container="app",resource="cpu"}', value: 0.75}
 `, stsq, reqQuery)
 	path := filepath.Join(t.TempDir(), "powerstate.yaml")
 	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {

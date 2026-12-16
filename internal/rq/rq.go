@@ -65,6 +65,22 @@ func getResourceQuota(cluster string, ss *model.SampleStream) (rq *resourceQuota
 }
 
 func getExistingQuotas(cluster string, result model.Matrix) {
+	type quotaKey struct {
+		ns, name, quotaType string
+	}
+	latestTs := make(map[quotaKey]model.Time)
+	for _, val := range result {
+		nsName, okNs := common.GetLabelValue(val, common.Namespace)
+		rqName, okRq := common.GetLabelValue(val, labelRQ)
+		qType, okType := common.GetLabelValue(val, common.Type)
+		if !okNs || !okRq || !okType {
+			continue
+		}
+		key := quotaKey{nsName, rqName, qType}
+		if ts := common.LastTimestamp(val); ts > latestTs[key] {
+			latestTs[key] = ts
+		}
+	}
 	for _, val := range result {
 		var rq *resourceQuota
 		if rq = getResourceQuota(cluster, val); rq == nil {
@@ -73,6 +89,10 @@ func getExistingQuotas(cluster string, result model.Matrix) {
 		var resource string
 		var ok bool
 		if resource, ok = common.GetLabelValue(val, common.Resource); !ok {
+			continue
+		}
+		qType := string(val.Metric[common.Type])
+		if common.LastTimestamp(val) < latestTs[quotaKey{string(val.Metric[common.Namespace]), string(val.Metric[labelRQ]), qType}] {
 			continue
 		}
 		value := common.LastValue(val)

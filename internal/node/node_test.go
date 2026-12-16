@@ -16,21 +16,32 @@ import (
 )
 
 func TestNetworkDeviceFilterKeepsUplinks(t *testing.T) {
-	pattern := strings.TrimSuffix(strings.TrimPrefix(common.NetworkDeviceSelector, `{device!~"`), `"}`)
-	excluded := regexp.MustCompile("^(?:" + pattern + ")$")
+	compile := func(selector string) *regexp.Regexp {
+		pattern := strings.TrimSuffix(strings.TrimPrefix(selector, `{device!~"`), `"}`)
+		return regexp.MustCompile("^(?:" + pattern + ")$")
+	}
+	excludedSpeed := compile(common.NetworkDeviceSelector)
+	excludedTraffic := compile(common.NetworkTrafficDeviceSelector)
 	for _, device := range []string{
 		"lo", "cni0", "cbr0", "flannel.1", "cali12345", "veth12345", "cilium_host",
 		"eni7f3c8a1b2d4", "azv012345", "vxlan-v6.calico", "wg-v6.cali",
-		"br-int", "ovn-k8s-mp0", "genev_sys_6081", "ovs-system",
+		"br-int", "br-ex", "breth0", "ovn-k8s-mp0", "genev_sys_6081", "ovs-system",
+		"a1b2c3d4e5f6789", "gke1234abcdef", "eth0.100", "bond0.200",
 	} {
-		if !excluded.MatchString(device) {
-			t.Errorf("internal device %q was not filtered", device)
+		if !excludedSpeed.MatchString(device) || !excludedTraffic.MatchString(device) {
+			t.Errorf("internal/virtual device %q was not filtered", device)
 		}
 	}
-	for _, device := range []string{"eth0", "ens5", "enX0", "eni0", "bond0", "br-ex"} {
-		if excluded.MatchString(device) {
+	for _, device := range []string{"eth0", "ens5", "enX0", "eni0"} {
+		if excludedSpeed.MatchString(device) || excludedTraffic.MatchString(device) {
 			t.Errorf("uplink %q was filtered", device)
 		}
+	}
+	if excludedSpeed.MatchString("bond0") {
+		t.Errorf("bond0 should be kept for network speed")
+	}
+	if !excludedTraffic.MatchString("bond0") {
+		t.Errorf("bond0 should be excluded from traffic sums to avoid double-counting member NICs")
 	}
 }
 
@@ -151,6 +162,21 @@ func TestGpuMemoryLabelUsesNodeDeviceCount(t *testing.T) {
 	}
 }
 
+func TestGkeMigPartitionLabelPreventsReplicaInference(t *testing.T) {
+	n := &node{gpuTotal: 2, gpuCapacity: 14, gpuAllocatable: 14, gpuReplicas: common.UnknownValue}
+	applyGpuLabels("gke-cluster", n, map[string]string{
+		"label_cloud_google_com_gke_accelerator":        "nvidia-tesla-a100",
+		"label_cloud_google_com_gke_gpu_partition_size": "1g.5gb",
+	})
+	n.setGpuCounts()
+	if !n.gpuMigCapable || n.gpuMigStrategy != "single" {
+		t.Fatalf("expected MIG capable/single, got capable=%v strategy=%q", n.gpuMigCapable, n.gpuMigStrategy)
+	}
+	if n.gpuReplicas != common.UnknownValue {
+		t.Fatalf("GKE MIG gpuReplicas = %d, want %d", n.gpuReplicas, common.UnknownValue)
+	}
+}
+
 func TestNodeMemoryUsesEachExportersIdentity(t *testing.T) {
 	promtool, err := exec.LookPath("promtool")
 	if err != nil {
@@ -158,13 +184,13 @@ func TestNodeMemoryUsesEachExportersIdentity(t *testing.T) {
 	}
 	wrapper := queryWrappersMap[common.HasInstanceLabelPodIp]
 	var utilization string
-	for q, wmh := range makeWmhMap(GetMemActualQuery(), common.MemoryActualWorkload, common.MemoryActualUtilization, wrapper.ExporterLabel()) {
+	for q, wmh := range makeWmhMap(MemActualQuery(wrapper.ExporterLabel()), common.MemoryActualWorkload, common.MemoryActualUtilization, wrapper.ExporterLabel()) {
 		if wmh == common.MemoryActualUtilization {
 			utilization = q
 		}
 	}
 	var nodeLabelUtilization string
-	for q, wmh := range makeWmhMap(memBaseQuery, common.MemoryBytes, common.MemoryUtilization, common.Node) {
+	for q, wmh := range makeWmhMap(MemUsedQuery(common.Node), common.MemoryBytes, common.MemoryUtilization, common.Node) {
 		if wmh == common.MemoryUtilization {
 			nodeLabelUtilization = q
 		}
@@ -189,8 +215,12 @@ tests:
       - {series: 'kube_pod_info{pod="node-exporter-b",pod_ip="10.0.0.2",node="b"}', values: '1'}
       - {series: 'kube_node_info{node="a"}', values: '1'}
       - {series: 'kube_node_info{node="b"}', values: '1'}
+      - {series: 'kube_node_info{node="c"}', values: '1'}
+      - {series: 'kube_node_info{node="d"}', values: '1'}
       - {series: 'container_memory_working_set_bytes{id="/",instance="kubelet-a:10250",kubernetes_io_hostname="a"}', values: '500'}
       - {series: 'container_memory_working_set_bytes{id="/",instance="kubelet-b:10250",node="b"}', values: '600'}
+      - {series: 'container_memory_working_set_bytes{id="/",instance="c:10250"}', values: '700'}
+      - {series: 'container_memory_working_set_bytes{id="/",instance="d"}', values: '800'}
       - {series: 'DCGM_FI_DEV_FB_USED{node="a",UUID="one",gpu="0"}', values: '5'}
       - {series: 'DCGM_FI_DEV_FB_FREE{node="a",UUID="one",gpu="0"}', values: '75'}
       - {series: 'DCGM_FI_DEV_FB_USED{node="a",UUID="one",gpu="0",GPU_I_ID="1"}', values: '1'}
@@ -209,17 +239,20 @@ tests:
         exp_samples: [{labels: '{node="a"}', value: 50}, {labels: '{node="b"}', value: 60}]
       - expr: %s
         eval_time: 0m
-        exp_samples: [{labels: '{node="dup"}', value: 70}, {labels: '{}', value: 80}]
+        exp_samples: [{labels: '{node="dup"}', value: 70}]
       - expr: %s
         eval_time: 0m
-        exp_samples: [{labels: '{node="a"}', value: 500}, {labels: '{node="b"}', value: 600}]
+        exp_samples: [{labels: '{}', value: 70}]
+      - expr: %s
+        eval_time: 0m
+        exp_samples: [{labels: '{node="a"}', value: 500}, {labels: '{node="b"}', value: 600}, {labels: '{node="c"}', value: 700}, {labels: '{node="d"}', value: 800}]
       - expr: %s
         eval_time: 0m
         exp_samples: [{labels: '{node="a"}', value: 160}]
       - expr: %s
         eval_time: 0m
         exp_samples: [{labels: '{node="a"}', value: 1.2}]
-`, wrapper.Query.Wrap(utilization), nodeLabelUtilization, workingSetQuery(), dcgmNodeMemoryQuery(), GpuUtilizationInDevicesQuery())
+`, wrapper.Query.Wrap(utilization), nodeLabelUtilization, fmt.Sprintf("sum(%s)", MemUsedQuery(common.Node)), workingSetQuery(), dcgmNodeMemoryQuery(), GpuUtilizationInDevicesQuery())
 	path := filepath.Join(t.TempDir(), "memory.yaml")
 	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
 		t.Fatal(err)
@@ -242,12 +275,16 @@ func TestNetworkWorkloadsDeduplicateScrapes(t *testing.T) {
 	add := func(metric, labels, values string) {
 		series = append(series, map[string]any{"series": metric + "{" + labels + "}", "values": values})
 	}
-	// Two node-exporter scrape jobs on the same node-labeled host plus an internal veth interface.
+	// Two node-exporter scrape jobs on the same node-labeled host plus internal/virtual/bond interfaces and disk.
 	for _, job := range []string{"a", "b"} {
 		add("node_network_receive_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="eth0"`, job), "0 200 400")
 		add("node_network_transmit_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="eth0"`, job), "0 100 200")
-		add("node_network_receive_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="veth123"`, job), "0 900 1800")
-		add("node_network_transmit_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="veth123"`, job), "0 900 1800")
+		for _, excluded := range []string{"veth123", "a1b2c3d4e5f6789", "gke1234abcdef", "br-ex", "eth0.100", "bond0"} {
+			add("node_network_receive_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device=%q`, job, excluded), "0 900 1800")
+			add("node_network_transmit_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device=%q`, job, excluded), "0 900 1800")
+		}
+		add("node_disk_read_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="nvme0n1"`, job), "0 400 800")
+		add("node_disk_written_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="nvme0n1"`, job), "0 200 400")
 	}
 	// Pod-IP mode: two scrape jobs on the same pod IP.
 	add("kube_pod_info", `node="n2",pod="node-exporter-n2",pod_ip="10.0.0.2"`, "1 1 1")
@@ -258,10 +295,12 @@ func TestNetworkWorkloadsDeduplicateScrapes(t *testing.T) {
 
 	nodeWrapper := queryWrappersMap[common.HasNodeLabel]
 	nodeQueries := common.NetworkWorkloadQueries(nodeWrapper.ExporterLabel())
+	diskQueries := common.DiskWorkloadQueries(nodeWrapper.ExporterLabel())
 	podIpWrapper := queryWrappersMap[common.HasInstanceLabelPodIp]
 	podIpQueries := common.NetworkWorkloadQueries(podIpWrapper.ExporterLabel())
 
 	// 200 bytes / 20s = 10 B/s rx, 100 bytes / 20s = 5 B/s tx on n1; 20 B/s rx, 10 B/s tx on n2.
+	// Disk: 400 / 20s = 20 B/s read, 200 / 20s = 10 B/s write on n1.
 	expressions = append(expressions,
 		map[string]any{
 			"expr":        nodeWrapper.SumQuery.Wrap(nodeQueries[common.NetReceivedBytes]),
@@ -282,6 +321,16 @@ func TestNetworkWorkloadsDeduplicateScrapes(t *testing.T) {
 			"expr":        podIpWrapper.SumQuery.Wrap(podIpQueries[common.NetTotalBytes]),
 			"eval_time":   "40s",
 			"exp_samples": []map[string]any{{"labels": `{node="n2"}`, "value": 30}},
+		},
+		map[string]any{
+			"expr":        nodeWrapper.SumQuery.Wrap(diskQueries[common.DiskTotalBytes]),
+			"eval_time":   "40s",
+			"exp_samples": []map[string]any{{"labels": `{node="n1"}`, "value": 30}},
+		},
+		map[string]any{
+			"expr":        fmt.Sprintf("sum(sum(%s) by (%s))", diskQueries[common.DiskTotalBytes], nodeWrapper.ExporterLabel()),
+			"eval_time":   "40s",
+			"exp_samples": []map[string]any{{"labels": "{}", "value": 30}},
 		},
 	)
 

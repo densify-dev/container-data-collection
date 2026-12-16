@@ -44,6 +44,13 @@ func LastSampleValue(ss *model.SampleStream) (value model.SampleValue) {
 	return
 }
 
+func LastTimestamp(ss *model.SampleStream) (ts model.Time) {
+	if len(ss.Values) > 0 {
+		ts = ss.Values[len(ss.Values)-1].Timestamp
+	}
+	return
+}
+
 func GetValue(ss *model.SampleStream, name string) (s string) {
 	s, _ = GetLabelValue(ss, name)
 	return

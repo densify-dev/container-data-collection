@@ -128,12 +128,17 @@ var (
 	EphemeralStorageUsageUtilization   = NewWorkloadMetricHolder(Ephemeral, Storage, Usage, Utilization)
 )
 
-// NetworkDeviceSelector excludes loopback and common internal virtual links, not CNI-managed uplinks.
-const NetworkDeviceSelector = `{device!~"lo|veth.*|docker.*|cilium.*|lxc.*|cali.*|flannel.*|cni[0-9]+|cbr[0-9]+|tunl0|vxlan(?:-v6)?[.]calico.*|wireguard[.]cali.*|wg-v6[.]cali.*|kube-ipvs0|eni[0-9a-f]{11}|azv.*|br-int|ovn-k8s-mp0|genev_sys_.*|ovs-system"}`
+const networkDevicePattern = `lo|veth.*|docker.*|cilium.*|lxc.*|cali.*|flannel.*|cni[0-9]+|cbr[0-9]+|tunl0|vxlan(?:-v6)?[.]calico.*|wireguard[.]cali.*|wg-v6[.]cali.*|kube-ipvs0|eni[0-9a-f]{11}|azv.*|br-int|br-ex|breth0|ovn-k8s-mp0|genev_sys_.*|ovs-system|[0-9a-f]{15}|gke[0-9a-f]+|.+[.][0-9]+`
+
+// NetworkDeviceSelector excludes loopback and common internal virtual links, not CNI-managed uplinks or bonds.
+const NetworkDeviceSelector = `{device!~"` + networkDevicePattern + `"}`
+
+// NetworkTrafficDeviceSelector also excludes bonded/teamed master interfaces so traffic is not double-counted with member NICs.
+const NetworkTrafficDeviceSelector = `{device!~"` + networkDevicePattern + `|bond[0-9]+|team[0-9]+"}`
 
 func NetworkWorkloadQueries(label model.LabelName) map[*WorkloadMetricHolder]string {
 	window := "[" + Params.Collection.SampleRateSt + "m])"
-	selector := strings.TrimSuffix(NetworkDeviceSelector, rightBrace) + fmt.Sprintf(`,%s!=""}`, label)
+	selector := strings.TrimSuffix(NetworkTrafficDeviceSelector, rightBrace) + fmt.Sprintf(`,%s!=""}`, label)
 	dedup := func(metric string) string {
 		return fmt.Sprintf("max by (%s, device) (irate(%s%s%s)", label, metric, selector, window)
 	}
@@ -148,6 +153,26 @@ func NetworkWorkloadQueries(label model.LabelName) map[*WorkloadMetricHolder]str
 		NetReceivedPackets: receivedPackets,
 		NetSentPackets:     sentPackets,
 		NetTotalPackets:    sentPackets + " + " + receivedPackets,
+	}
+}
+
+func DiskWorkloadQueries(label model.LabelName) map[*WorkloadMetricHolder]string {
+	window := "[" + Params.Collection.SampleRateSt + "m])"
+	selector := fmt.Sprintf(`{device!~"dm-.*",%s!=""}`, label)
+	dedup := func(metric string) string {
+		return fmt.Sprintf("max by (%s, device) (irate(%s%s%s)", label, metric, selector, window)
+	}
+	readBytes := dedup("node_disk_read_bytes_total")
+	writeBytes := dedup("node_disk_written_bytes_total")
+	readOps := dedup("node_disk_reads_completed_total")
+	writeOps := dedup("node_disk_writes_completed_total")
+	return map[*WorkloadMetricHolder]string{
+		DiskReadBytes:  readBytes,
+		DiskWriteBytes: writeBytes,
+		DiskTotalBytes: readBytes + " + " + writeBytes,
+		DiskReadOps:    readOps,
+		DiskWriteOps:   writeOps,
+		DiskTotalOps:   readOps + " + " + writeOps,
 	}
 }
 
@@ -280,7 +305,7 @@ func GetWorkloadQueryVariantsFieldConversion(callDepth int, fileName, metricName
 				delete(results, cluster)
 			}
 		}
-		ProcessResults(callDepth, results, err, query, func(cluster string, result model.Matrix) {
+		ProcessResultsWithMetric(callDepth, metricName, results, err, query, func(cluster string, result model.Matrix) {
 			if result.Len() == 0 {
 				return
 			}

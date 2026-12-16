@@ -80,6 +80,21 @@ func extractCRQAttributes(cluster string, result model.Matrix) {
 }
 
 func getExistingQuotas(cluster string, result model.Matrix) {
+	type quotaKey struct {
+		name, quotaType string
+	}
+	latestTs := make(map[quotaKey]model.Time)
+	for _, val := range result {
+		crqName, okCrq := common.GetLabelValue(val, labelCrq)
+		qType, okType := common.GetLabelValue(val, common.Type)
+		if !okCrq || !okType {
+			continue
+		}
+		key := quotaKey{crqName, qType}
+		if ts := common.LastTimestamp(val); ts > latestTs[key] {
+			latestTs[key] = ts
+		}
+	}
 	for _, val := range result {
 		var crqNameLabel model.LabelValue
 		var ok bool
@@ -92,6 +107,10 @@ func getExistingQuotas(cluster string, result model.Matrix) {
 		}
 		var resourceLabel model.LabelValue
 		if resourceLabel, ok = val.Metric[common.Resource]; !ok {
+			continue
+		}
+		qType := string(val.Metric[common.Type])
+		if common.LastTimestamp(val) < latestTs[quotaKey{crqName, qType}] {
 			continue
 		}
 		resource := string(resourceLabel)

@@ -259,29 +259,15 @@ func Metrics() {
 
 		getMemoryMetrics(qw)
 
-		query = qw.Query.Wrap(`round(increase(node_vmstat_oom_kill{}[` + common.Params.Collection.SampleRateSt + `m]))`)
+		query = qw.Query.Wrap(fmt.Sprintf(`max by (%s) (round(increase(node_vmstat_oom_kill{%s!=""}[%sm])))`, qw.ExporterLabel(), qw.ExporterLabel(), common.Params.Collection.SampleRateSt))
 		common.OomKillEvents.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
-		query = qw.SumQuery.Wrap(`round(increase(node_cpu_core_throttles_total{}[` + common.Params.Collection.SampleRateSt + `m]))`)
+		query = qw.SumQuery.Wrap(fmt.Sprintf(`max by (%s, core, package) (round(increase(node_cpu_core_throttles_total{%s!=""}[%sm])))`, qw.ExporterLabel(), qw.ExporterLabel(), common.Params.Collection.SampleRateSt))
 		common.CpuThrottlingEvents.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
-		query = qw.SumQuery.Wrap(`irate(node_disk_read_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskReadBytes.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
-
-		query = qw.SumQuery.Wrap(`irate(node_disk_written_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskWriteBytes.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
-
-		query = qw.SumQuery.Wrap(`irate(node_disk_read_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_written_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskTotalBytes.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
-
-		query = qw.SumQuery.Wrap(`irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskReadOps.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
-
-		query = qw.SumQuery.Wrap(`irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-		common.DiskWriteOps.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
-
-		query = qw.SumQuery.Wrap(`(irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]))`)
-		common.DiskTotalOps.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
+		for metric, diskQuery := range common.DiskWorkloadQueries(qw.ExporterLabel()) {
+			metric.GetWorkloadFieldsFunc(qw.SumQuery.Wrap(diskQuery), qw.MetricField, fieldsFunc, common.NodeEntityKind)
+		}
 
 		for metric, networkQuery := range common.NetworkWorkloadQueries(qw.ExporterLabel()) {
 			metric.GetWorkloadFieldsFunc(qw.SumQuery.Wrap(networkQuery), qw.MetricField, fieldsFunc, common.NodeEntityKind)
@@ -540,26 +526,27 @@ func SumToAverage(query string) string {
 }
 
 const (
-	memBaseQuery                             = "node_memory_MemTotal_bytes{} - node_memory_MemFree_bytes{}"
-	memActualQuery                           = "node_memory_MemTotal_bytes{} - (node_memory_MemFree_bytes{} + node_memory_Cached_bytes{} + node_memory_Buffers_bytes{} + (node_memory_SReclaimable_bytes{} or (0 * node_memory_MemTotal_bytes{})))"
 	memBaseWsQuery                           = `container_memory_working_set_bytes{id="/"}`
 	k8sIoHostname                            = "kubernetes_io_hostname"
 	utilizationFmt                           = `((%s) / on (%s) %s) * 100`
-	utilizationBaseQueryTotal                = `node_memory_MemTotal_bytes{}`
 	utilizationBaseQueryAllocatable          = `kube_node_status_allocatable{resource="memory"}`
 	utilizationBaseQueryEphemeralAllocatable = `kube_node_status_allocatable{resource="ephemeral_storage"}`
 )
 
 var ephemeralStorageBaseQuery = common.EphemeralExporterLabelReplace(`ephemeral_storage_node_capacity{} - ephemeral_storage_node_available{}`)
 
-func GetMemActualQuery() string {
-	return memActualQuery
+func MemUsedQuery(label model.LabelName) string {
+	return fmt.Sprintf(`max by (%s) (node_memory_MemTotal_bytes{%s!=""} - node_memory_MemFree_bytes{})`, label, label)
+}
+
+func MemActualQuery(label model.LabelName) string {
+	return fmt.Sprintf(`max by (%s) (node_memory_MemTotal_bytes{%s!=""} - (node_memory_MemFree_bytes{} + node_memory_Cached_bytes{} + node_memory_Buffers_bytes{} + (node_memory_SReclaimable_bytes{} or (0 * node_memory_MemTotal_bytes{}))))`, label, label)
 }
 
 func getMemoryMetrics(qw *QueryWrapper) {
 	var wmhms []map[string]*common.WorkloadMetricHolder
-	wmhms = append(wmhms, makeWmhMap(memBaseQuery, common.MemoryBytes, common.MemoryUtilization, qw.ExporterLabel()))
-	wmhms = append(wmhms, makeWmhMap(GetMemActualQuery(), common.MemoryActualWorkload, common.MemoryActualUtilization, qw.ExporterLabel()))
+	wmhms = append(wmhms, makeWmhMap(MemUsedQuery(qw.ExporterLabel()), common.MemoryBytes, common.MemoryUtilization, qw.ExporterLabel()))
+	wmhms = append(wmhms, makeWmhMap(MemActualQuery(qw.ExporterLabel()), common.MemoryActualWorkload, common.MemoryActualUtilization, qw.ExporterLabel()))
 	fieldsFunc := qw.FieldsFunc(overrideNodeNameFieldsFunc)
 	for _, wmhm := range wmhms {
 		for baseQuery, wmh := range wmhm {
@@ -569,17 +556,16 @@ func getMemoryMetrics(qw *QueryWrapper) {
 	}
 }
 
-func makeWmhMap(baseQuery string, absolute, utilization *common.WorkloadMetricHolder, label model.LabelName) map[string]*common.WorkloadMetricHolder {
-	numerator := fmt.Sprintf("max by (%s) (%s)", label, baseQuery)
-	divisor := fmt.Sprintf("max by (%s) (%s)", label, utilizationBaseQueryTotal)
+func makeWmhMap(numerator string, absolute, utilization *common.WorkloadMetricHolder, label model.LabelName) map[string]*common.WorkloadMetricHolder {
+	divisor := fmt.Sprintf(`max by (%s) (node_memory_MemTotal_bytes{%s!=""})`, label, label)
 	utilizationQuery := fmt.Sprintf(utilizationFmt, numerator, label, divisor)
-	return map[string]*common.WorkloadMetricHolder{baseQuery: absolute, utilizationQuery: utilization}
+	return map[string]*common.WorkloadMetricHolder{numerator: absolute, utilizationQuery: utilization}
 }
 
 func workingSetQuery() string {
 	// cAdvisor runs on the kubelet, so its series do not use node-exporter pod IPs.
 	byHostname := common.LabelReplace(`container_memory_working_set_bytes{id="/",node=""}`, common.Node, k8sIoHostname, common.HasValue)
-	byInstance := common.LabelReplace(`container_memory_working_set_bytes{id="/",node="",kubernetes_io_hostname=""}`, common.Node, common.Instance, common.HasValue)
+	byInstance := `label_replace(container_memory_working_set_bytes{id="/",node="",kubernetes_io_hostname=""}, "node", "$1", "instance", "([^:]+)(?::.*)?")`
 	return "max by (node) ((" + memBaseWsQuery + " or " + byHostname + " or " + byInstance + ") and on (node) kube_node_info{})"
 }
 

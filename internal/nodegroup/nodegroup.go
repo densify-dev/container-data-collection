@@ -414,29 +414,15 @@ func Metrics() {
 				query = node.AggregateCpuUtilizationQuery(qw.ExporterLabel(), qw.Query.Wrap)
 				getWorkload(common.CpuUtilization, query, nodeGroupLabels, ccqa)
 
-				query = qw.Query.Wrap(`(node_memory_MemTotal_bytes{} - node_memory_MemFree_bytes{})`)
+				query = qw.Query.Wrap(node.MemUsedQuery(qw.ExporterLabel()))
 				getWorkload(common.MemoryBytes, query, nodeGroupLabels, ccqa)
 
-				query = qw.Query.Wrap(fmt.Sprintf("(%s)", node.GetMemActualQuery()))
+				query = qw.Query.Wrap(node.MemActualQuery(qw.ExporterLabel()))
 				getWorkload(common.MemoryActualWorkload, query, nodeGroupLabels, ccqa)
 
-				query = qw.SumQuery.Wrap(`irate(node_disk_read_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.DiskReadBytes, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_disk_written_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.DiskWriteBytes, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_disk_read_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_written_bytes_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.DiskTotalBytes, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.DiskReadOps, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m])`)
-				getWorkload(common.DiskWriteOps, query, nodeGroupLabels, ccqa)
-
-				query = qw.SumQuery.Wrap(`(irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]))`)
-				getWorkload(common.DiskTotalOps, query, nodeGroupLabels, ccqa)
+				for metric, diskQuery := range common.DiskWorkloadQueries(qw.ExporterLabel()) {
+					getWorkload(metric, qw.SumQuery.Wrap(diskQuery), nodeGroupLabels, ccqa)
+				}
 
 				for metric, networkQuery := range common.NetworkWorkloadQueries(qw.ExporterLabel()) {
 					getWorkload(metric, qw.SumQuery.Wrap(networkQuery), nodeGroupLabels, ccqa)

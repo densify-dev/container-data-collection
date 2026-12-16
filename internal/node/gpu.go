@@ -15,6 +15,8 @@ const (
 	shared      = "shared"
 	clients     = "clients"
 	per         = "per"
+	partition   = "partition"
+	migSingle   = "single"
 	// Nvidia consts
 	nvidiaPciVendorId = "pci_10de"
 	present           = "present"
@@ -65,10 +67,11 @@ type gkeGpuData struct {
 	modelName        string
 	sharingStrategy  string
 	maxSharedClients int
+	partitionSize    string
 }
 
 func (g *gkeGpuData) hasData() bool {
-	return g.modelName != common.Empty || g.sharingStrategy != common.Empty || g.maxSharedClients > 0
+	return g.modelName != common.Empty || g.sharingStrategy != common.Empty || g.maxSharedClients > 0 || g.partitionSize != common.Empty
 }
 
 func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
@@ -76,6 +79,7 @@ func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
 	common.SetLabelValue(cluster, &ggd.modelName, gpuLabels, getLabelName(gke, false, accelerator))
 	common.SetLabelValue(cluster, &ggd.sharingStrategy, gpuLabels, getLabelName(gke, true, sharing, strategy))
 	common.SetLabelValue(cluster, &ggd.maxSharedClients, gpuLabels, getLabelName(gke, false, common.Max, shared, clients, per, common.Gpu))
+	common.SetLabelValue(cluster, &ggd.partitionSize, gpuLabels, getLabelName(gke, true, partition, common.Size))
 	var nvidiaGpuPresent bool
 	common.SetLabelValue(cluster, &nvidiaGpuPresent, gpuLabels, getLabelName(common.Nvidia, true, present))
 	if !nvidiaGpuPresent {
@@ -89,6 +93,10 @@ func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
 			if ggd.maxSharedClients > 0 {
 				n.gpuReplicas = ggd.maxSharedClients
 			}
+			if ggd.partitionSize != common.Empty {
+				n.gpuMigCapable = true
+				n.gpuMigStrategy = migSingle
+			}
 		}
 		return
 	}
@@ -101,6 +109,10 @@ func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
 	common.SetLabelValue(cluster, &n.gpuMigCapable, gpuLabels, getLabelName(common.Nvidia, false, mig, capable))
 	if n.gpuMigCapable {
 		common.SetLabelValue(cluster, &n.gpuMigStrategy, gpuLabels, getLabelName(common.Nvidia, false, mig, strategy))
+	}
+	if ggd.partitionSize != common.Empty && n.gpuMigStrategy == common.Empty {
+		n.gpuMigCapable = true
+		n.gpuMigStrategy = migSingle
 	}
 	common.SetLabelValue(cluster, &n.gpuMpsCapable, gpuLabels, getLabelName(common.Nvidia, false, mps, capable))
 	common.SetLabelValue(cluster, &n.gpuVgpuPresent, gpuLabels, getLabelName(common.Nvidia, false, vgpu, present))

@@ -188,6 +188,7 @@ type hpaTargetMetric struct {
 	Name  string  `json:"name"`
 	Type  string  `json:"type"`
 	Value float64 `json:"value"`
+	ts    model.Time
 }
 
 func (htm *hpaTargetMetric) String() (s string) {
@@ -485,10 +486,11 @@ const daemonSetSizeQuery = `max by (namespace,daemonset) (kube_daemonset_status_
 
 func containerPowerStateQuery(sampleRate uint64) string {
 	const byUid = "namespace,pod,uid,container"
-	regular := fmt.Sprintf(`max by (%s) (sum_over_time(kube_pod_container_info{}[%dm])) - max by (%s) (sum_over_time(kube_pod_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_container_info{}[%dm])/100000)`,
-		byUid, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
-	sidecar := fmt.Sprintf(`max by (%s) (sum_over_time(kube_pod_init_container_info{restart_policy="Always"}[%dm])) - max by (%s) (sum_over_time(kube_pod_init_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_init_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_init_container_info{}[%dm])/100000)`,
-		byUid, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
+	const byContainerId = byUid + ",container_id"
+	regular := fmt.Sprintf(`sum by (%s) (max by (%s) (sum_over_time(kube_pod_container_info{}[%dm]))) - max by (%s) (sum_over_time(kube_pod_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_container_info{}[%dm])/100000)`,
+		byUid, byContainerId, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
+	sidecar := fmt.Sprintf(`sum by (%s) (max by (%s) (sum_over_time(kube_pod_init_container_info{restart_policy="Always"}[%dm]))) - max by (%s) (sum_over_time(kube_pod_init_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_init_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_init_container_info{}[%dm])/100000)`,
+		byUid, byContainerId, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
 	return fmt.Sprintf(`max by (namespace,pod,container) (sgn(%s or %s))`, regular, sidecar)
 }
 
@@ -1065,34 +1067,44 @@ func toMib(q string) string {
 	return fmt.Sprintf("(%s / %d)", q, common.Mib)
 }
 
+const gpuExporterExclusionName = "exclude-by-gpu-exporter"
+
 func getGpuWorkloads(range5Min *v1.Range, wq *workloadQuery, sampleRate uint64) {
-	ge := common.DetermineGpuExporter(range5Min)
-	if ge == "" {
+	exporters := common.ActiveGpuExporters(range5Min)
+	if len(exporters) == 0 {
 		return
 	}
 	gqg := common.GpuQueryGenerator{}
 	gpuWorkloadQueries := makeGpuWorkloadQueries(sampleRate)
 	wq.aggregatorAsSuffix = true
-	for _, agg := range aggregators {
-		for _, gwq := range gpuWorkloadQueries {
-			baseQuery := gwq.baseQuery[ge]
-			if baseQuery == common.Empty {
-				continue
+	defer func() {
+		wq.aggregatorAsSuffix = false
+		common.UnregisterClusterQueryExclusion(gpuExporterExclusionName)
+	}()
+	for _, ge := range exporters {
+		activeExporter := ge
+		common.RegisterClusterQueryExclusion(gpuExporterExclusionName, func(cluster, _ string) bool {
+			return cluster != common.Empty && common.GetGpuExporterType(range5Min, cluster) != activeExporter
+		})
+		for _, agg := range aggregators {
+			for _, gwq := range gpuWorkloadQueries {
+				baseQuery := gwq.baseQuery[ge]
+				if baseQuery == common.Empty {
+					continue
+				}
+				wq.metricName = gwq.metricName
+				if gwq.appendToPrevious {
+					wq.baseQuery += baseQuery
+				} else {
+					gqg.F = gwq.queryFunc[ge]
+					gqg.UseSubquery = gwq.useSubquery[ge]
+					wq.baseQuery = gqg.GpuAggOverTimeQuery(baseQuery, agg)
+				}
+				wq.aggregators = map[string]string{agg: common.Empty}
+				getWorkload(wq)
 			}
-			wq.metricName = gwq.metricName
-			if gwq.appendToPrevious {
-				wq.baseQuery += baseQuery
-			} else {
-				gqg.F = gwq.queryFunc[ge]
-				gqg.UseSubquery = gwq.useSubquery[ge]
-				wq.baseQuery = gqg.GpuAggOverTimeQuery(baseQuery, agg)
-			}
-			wq.aggregators = map[string]string{agg: common.Empty}
-			getWorkload(wq)
 		}
 	}
-	// restore the default
-	wq.aggregatorAsSuffix = false
 }
 
 const (

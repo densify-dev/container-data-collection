@@ -63,6 +63,11 @@ func TestCpuUtilizationWeightsCoresAcrossReportingNodes(t *testing.T) {
 	}
 	for index, cores := range []int{2, 16} {
 		name := fmt.Sprintf("labeled%d", index)
+		addLabeled("kube_node_labels", fmt.Sprintf(`node=%q,label_pool="workers"`, name), "1 1 1")
+		for _, job := range []string{"a", "b"} {
+			addLabeled("node_memory_MemTotal_bytes", fmt.Sprintf(`node=%q,instance="10.1.0.%d:9100",job=%q`, name, index+1, job), "100 100 100")
+			addLabeled("node_memory_MemFree_bytes", fmt.Sprintf(`node=%q,instance="10.1.0.%d:9100",job=%q`, name, index+1, job), "30 30 30")
+		}
 		for cpu := range cores {
 			addLabeled("node_cpu_seconds_total", fmt.Sprintf(`node=%q,instance="10.1.0.%d:9100",cpu="%d",job="a",mode="idle"`, name, index+1, cpu), "0 20 40")
 			addLabeled("node_cpu_seconds_total", fmt.Sprintf(`node=%q,instance="10.1.0.%d:9100",cpu="%d",job="a",mode="user"`, name, index+1, cpu), []string{"0 20 40", "0 0 0"}[index])
@@ -74,13 +79,22 @@ func TestCpuUtilizationWeightsCoresAcrossReportingNodes(t *testing.T) {
 			}
 		}
 	}
+	nodeWrapper := QueryWrappersMap(feature)[common.HasNodeLabel]
+	groupMem := common.FormatRepeatedAuto(nodeWrapper.Query.Wrap(node.MemUsedQuery(nodeWrapper.ExporterLabel())), "label_pool")
 	data, err := yaml.Marshal(map[string]any{"evaluation_interval": "20s", "tests": []map[string]any{
 		{"interval": "20s", "input_series": series, "promql_expr_test": expressions},
-		{"interval": "20s", "input_series": labeledSeries, "promql_expr_test": []map[string]any{{
-			"expr":        node.AggregateCpuUtilizationQuery(common.Node, func(q string) string { return "sum(" + q + ")" }),
-			"eval_time":   "40s",
-			"exp_samples": []map[string]any{{"labels": "{}", "value": (2.0 / 18.0) * 100}},
-		}}},
+		{"interval": "20s", "input_series": labeledSeries, "promql_expr_test": []map[string]any{
+			{
+				"expr":        node.AggregateCpuUtilizationQuery(common.Node, func(q string) string { return "sum(" + q + ")" }),
+				"eval_time":   "40s",
+				"exp_samples": []map[string]any{{"labels": "{}", "value": (2.0 / 18.0) * 100}},
+			},
+			{
+				"expr":        groupMem,
+				"eval_time":   "40s",
+				"exp_samples": []map[string]any{{"labels": `{label_pool="workers"}`, "value": 140}},
+			},
+		}},
 	}})
 	if err != nil {
 		t.Fatal(err)
