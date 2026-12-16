@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v7.1.0
@@ -40,6 +42,9 @@ jobs:
           tar -xzf "$work/$archive_name" -C "$RUNNER_TEMP/bin" --strip-components=1 "$version_dir/promtool"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/promtool" --version
+
+      - name: Generate version file
+        run: go generate ./internal/common
 
       - name: Run tests
         run: go test -v -count=1 ./...
