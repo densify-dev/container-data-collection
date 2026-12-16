@@ -115,19 +115,23 @@ func getLabelName(labelProvider string, includeGpu bool, elements ...string) str
 }
 
 func (n *node) setGpuCounts() {
-	if n.gpuAllocatable <= 0 {
+	gpuSlots := n.gpuCapacity
+	if gpuSlots <= 0 {
+		gpuSlots = n.gpuAllocatable
+	}
+	if gpuSlots <= 0 {
 		return
 	}
 	migEnabled := n.gpuMigStrategy != "" && n.gpuMigStrategy != "none"
-	// Replicas is a per-device factor, not the node-wide number of allocatable slots.
-	if n.gpuTotal == common.UnknownValue && n.gpuReplicas > 0 && n.gpuAllocatable%n.gpuReplicas == 0 {
-		n.gpuTotal = n.gpuAllocatable / n.gpuReplicas
+	// Replicas is a per-device factor, not the node-wide number of GPU slots.
+	if n.gpuTotal == common.UnknownValue && n.gpuReplicas > 0 && gpuSlots%n.gpuReplicas == 0 {
+		n.gpuTotal = gpuSlots / n.gpuReplicas
 	}
-	if n.gpuReplicas == common.UnknownValue && !migEnabled && n.gpuTotal > 0 && n.gpuAllocatable >= n.gpuTotal && n.gpuAllocatable%n.gpuTotal == 0 {
-		n.gpuReplicas = n.gpuAllocatable / n.gpuTotal
+	if n.gpuReplicas == common.UnknownValue && !migEnabled && n.gpuTotal > 0 && gpuSlots >= n.gpuTotal && gpuSlots%n.gpuTotal == 0 {
+		n.gpuReplicas = gpuSlots / n.gpuTotal
 	}
 	if n.gpuTotal == common.UnknownValue && n.gpuSharingStrategy == "" && !migEnabled {
-		n.gpuTotal = n.gpuAllocatable
+		n.gpuTotal = gpuSlots
 		if n.gpuReplicas == common.UnknownValue && n.gpuVendor != "" {
 			n.gpuReplicas = 1
 		}

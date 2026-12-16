@@ -1,0 +1,45 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install latest promtool
+        run: |
+          work="$RUNNER_TEMP/promtool"
+          mkdir -p "$work" "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$work/sha256sums.txt" \
+            https://github.com/prometheus/prometheus/releases/latest/download/sha256sums.txt
+          checksum_line=$(grep -E '^[0-9a-f]{64}  prometheus-[0-9]+\.[0-9]+\.[0-9]+\.linux-amd64\.tar\.gz$' "$work/sha256sums.txt")
+          archive_name=${checksum_line##*  }
+          version_dir=${archive_name%.tar.gz}
+          version=${version_dir#prometheus-}
+          version=${version%.linux-amd64}
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$work/$archive_name" \
+            "https://github.com/prometheus/prometheus/releases/download/v${version}/${archive_name}"
+          (cd "$work" && printf '%s\n' "$checksum_line" | sha256sum --check)
+          tar -xzf "$work/$archive_name" -C "$RUNNER_TEMP/bin" --strip-components=1 "$version_dir/promtool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/promtool" --version
+
+      - name: Run tests
+        run: go test -v -count=1 ./...

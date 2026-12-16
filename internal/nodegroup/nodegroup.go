@@ -411,7 +411,7 @@ func Metrics() {
 				if !qw.MatchesCluster(cluster) {
 					continue
 				}
-				query = node.AggregateCpuUtilizationQuery(string(qw.ExporterLabel()), qw.Query.Wrap)
+				query = node.AggregateCpuUtilizationQuery(qw.ExporterLabel(), qw.Query.Wrap)
 				getWorkload(common.CpuUtilization, query, nodeGroupLabels, ccqa)
 
 				query = qw.Query.Wrap(`(node_memory_MemTotal_bytes{} - node_memory_MemFree_bytes{})`)
@@ -438,7 +438,7 @@ func Metrics() {
 				query = qw.SumQuery.Wrap(`(irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]))`)
 				getWorkload(common.DiskTotalOps, query, nodeGroupLabels, ccqa)
 
-				for metric, networkQuery := range common.NetworkWorkloadQueries() {
+				for metric, networkQuery := range common.NetworkWorkloadQueries(qw.ExporterLabel()) {
 					getWorkload(metric, qw.SumQuery.Wrap(networkQuery), nodeGroupLabels, ccqa)
 				}
 			}

@@ -131,12 +131,16 @@ var (
 // NetworkDeviceSelector excludes loopback and common internal virtual links, not CNI-managed uplinks.
 const NetworkDeviceSelector = `{device!~"lo|veth.*|docker.*|cilium.*|lxc.*|cali.*|flannel.*|cni[0-9]+|cbr[0-9]+|tunl0|vxlan(?:-v6)?[.]calico.*|wireguard[.]cali.*|wg-v6[.]cali.*|kube-ipvs0|eni[0-9a-f]{11}|azv.*|br-int|ovn-k8s-mp0|genev_sys_.*|ovs-system"}`
 
-func NetworkWorkloadQueries() map[*WorkloadMetricHolder]string {
+func NetworkWorkloadQueries(label model.LabelName) map[*WorkloadMetricHolder]string {
 	window := "[" + Params.Collection.SampleRateSt + "m])"
-	receivedBytes := "irate(node_network_receive_bytes_total" + NetworkDeviceSelector + window
-	sentBytes := "irate(node_network_transmit_bytes_total" + NetworkDeviceSelector + window
-	receivedPackets := "irate(node_network_receive_packets_total" + NetworkDeviceSelector + window
-	sentPackets := "irate(node_network_transmit_packets_total" + NetworkDeviceSelector + window
+	selector := strings.TrimSuffix(NetworkDeviceSelector, rightBrace) + fmt.Sprintf(`,%s!=""}`, label)
+	dedup := func(metric string) string {
+		return fmt.Sprintf("max by (%s, device) (irate(%s%s%s)", label, metric, selector, window)
+	}
+	receivedBytes := dedup("node_network_receive_bytes_total")
+	sentBytes := dedup("node_network_transmit_bytes_total")
+	receivedPackets := dedup("node_network_receive_packets_total")
+	sentPackets := dedup("node_network_transmit_packets_total")
 	return map[*WorkloadMetricHolder]string{
 		NetReceivedBytes:   receivedBytes,
 		NetSentBytes:       sentBytes,

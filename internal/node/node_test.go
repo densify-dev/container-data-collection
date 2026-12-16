@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	cconf "github.com/densify-dev/container-config/config"
 	"github.com/densify-dev/container-data-collection/internal/common"
 	"github.com/prometheus/common/model"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNetworkDeviceFilterKeepsUplinks(t *testing.T) {
@@ -115,6 +117,9 @@ func TestGpuCountsKeepReplicaFactorsSeparateFromAllocatable(t *testing.T) {
 	}{
 		{"dedicated GKE", node{gpuVendor: common.Nvidia, gpuTotal: common.UnknownValue, gpuAllocatable: 2, gpuReplicas: common.UnknownValue}, 1},
 		{"four shared devices", node{gpuTotal: 4, gpuAllocatable: 16, gpuReplicas: common.UnknownValue}, 4},
+		{"unhealthy GPU on DCGM-only unshared node", node{gpuTotal: 4, gpuCapacity: 4, gpuAllocatable: 3, gpuReplicas: common.UnknownValue}, 1},
+		{"unhealthy GPU on DCGM-only shared node", node{gpuTotal: 4, gpuCapacity: 16, gpuAllocatable: 12, gpuReplicas: common.UnknownValue}, 4},
+		{"all GPUs unhealthy with capacity known", node{gpuTotal: 4, gpuCapacity: 4, gpuAllocatable: 0, gpuReplicas: common.UnknownValue}, 1},
 		{"allocatable without device information", node{gpuTotal: common.UnknownValue, gpuAllocatable: 16, gpuReplicas: common.UnknownValue}, common.UnknownValue},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -217,6 +222,77 @@ tests:
 `, wrapper.Query.Wrap(utilization), nodeLabelUtilization, workingSetQuery(), dcgmNodeMemoryQuery(), GpuUtilizationInDevicesQuery())
 	path := filepath.Join(t.TempDir(), "memory.yaml")
 	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(promtool, "test", "rules", path).CombinedOutput(); err != nil {
+		t.Fatalf("promtool: %v\n%s", err, output)
+	}
+}
+
+func TestNetworkWorkloadsDeduplicateScrapes(t *testing.T) {
+	promtool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is required for PromQL evaluation")
+	}
+	oldParams := common.Params
+	common.Params = &cconf.Parameters{Collection: &cconf.CollectionParameters{SampleRateSt: "1"}}
+	t.Cleanup(func() { common.Params = oldParams })
+
+	var series, expressions []map[string]any
+	add := func(metric, labels, values string) {
+		series = append(series, map[string]any{"series": metric + "{" + labels + "}", "values": values})
+	}
+	// Two node-exporter scrape jobs on the same node-labeled host plus an internal veth interface.
+	for _, job := range []string{"a", "b"} {
+		add("node_network_receive_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="eth0"`, job), "0 200 400")
+		add("node_network_transmit_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="eth0"`, job), "0 100 200")
+		add("node_network_receive_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="veth123"`, job), "0 900 1800")
+		add("node_network_transmit_bytes_total", fmt.Sprintf(`node="n1",instance="10.0.0.1:9100",job=%q,device="veth123"`, job), "0 900 1800")
+	}
+	// Pod-IP mode: two scrape jobs on the same pod IP.
+	add("kube_pod_info", `node="n2",pod="node-exporter-n2",pod_ip="10.0.0.2"`, "1 1 1")
+	for _, job := range []string{"a", "b"} {
+		add("node_network_receive_bytes_total", fmt.Sprintf(`instance="10.0.0.2:9100",job=%q,device="ens5"`, job), "0 400 800")
+		add("node_network_transmit_bytes_total", fmt.Sprintf(`instance="10.0.0.2:9100",job=%q,device="ens5"`, job), "0 200 400")
+	}
+
+	nodeWrapper := queryWrappersMap[common.HasNodeLabel]
+	nodeQueries := common.NetworkWorkloadQueries(nodeWrapper.ExporterLabel())
+	podIpWrapper := queryWrappersMap[common.HasInstanceLabelPodIp]
+	podIpQueries := common.NetworkWorkloadQueries(podIpWrapper.ExporterLabel())
+
+	// 200 bytes / 20s = 10 B/s rx, 100 bytes / 20s = 5 B/s tx on n1; 20 B/s rx, 10 B/s tx on n2.
+	expressions = append(expressions,
+		map[string]any{
+			"expr":        nodeWrapper.SumQuery.Wrap(nodeQueries[common.NetReceivedBytes]),
+			"eval_time":   "40s",
+			"exp_samples": []map[string]any{{"labels": `{node="n1"}`, "value": 10}},
+		},
+		map[string]any{
+			"expr":        nodeWrapper.SumQuery.Wrap(nodeQueries[common.NetTotalBytes]),
+			"eval_time":   "40s",
+			"exp_samples": []map[string]any{{"labels": `{node="n1"}`, "value": 15}},
+		},
+		map[string]any{
+			"expr":        fmt.Sprintf("sum(sum(%s) by (%s))", nodeQueries[common.NetTotalBytes], nodeWrapper.ExporterLabel()),
+			"eval_time":   "40s",
+			"exp_samples": []map[string]any{{"labels": "{}", "value": 15}},
+		},
+		map[string]any{
+			"expr":        podIpWrapper.SumQuery.Wrap(podIpQueries[common.NetTotalBytes]),
+			"eval_time":   "40s",
+			"exp_samples": []map[string]any{{"labels": `{node="n2"}`, "value": 30}},
+		},
+	)
+
+	data, err := yaml.Marshal(map[string]any{"evaluation_interval": "20s", "tests": []map[string]any{{
+		"interval": "20s", "input_series": series, "promql_expr_test": expressions,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "network.yaml")
+	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if output, err := exec.Command(promtool, "test", "rules", path).CombinedOutput(); err != nil {

@@ -48,17 +48,40 @@ func TestCpuUtilizationWeightsCoresAcrossReportingNodes(t *testing.T) {
 	}
 	feature := &labelFeature{labelNames: []model.LabelName{"label_pool"}}
 	wrapper := QueryWrappersMap(feature)[common.HasInstanceLabelPodIp]
-	group := common.FormatRepeatedAuto(node.AggregateCpuUtilizationQuery(string(wrapper.ExporterLabel()), wrapper.Query.Wrap), "label_pool")
-	cluster := node.AggregateCpuUtilizationQuery("node,instance", func(q string) string { return "sum(" + q + ")" })
+	group := common.FormatRepeatedAuto(node.AggregateCpuUtilizationQuery(wrapper.ExporterLabel(), wrapper.Query.Wrap), "label_pool")
+	cluster := node.AggregateCpuUtilizationQuery(wrapper.ExporterLabel(), func(q string) string { return "sum(" + q + ")" })
 	for _, test := range []struct{ query, labels string }{{group, `{label_pool="workers"}`}, {cluster, "{}"}} {
 		expressions = append(expressions, map[string]any{
 			"expr": test.query, "eval_time": "40s",
 			"exp_samples": []map[string]any{{"labels": test.labels, "value": (2.0 / 18.0) * 100}},
 		})
 	}
-	data, err := yaml.Marshal(map[string]any{"evaluation_interval": "20s", "tests": []map[string]any{{
-		"interval": "20s", "input_series": series, "promql_expr_test": expressions,
-	}}})
+	// Separate HasNodeLabel cluster: two scrapes with different instances on node0 plus an unlabeled stray scrape.
+	var labeledSeries []map[string]any
+	addLabeled := func(metric, labels, values string) {
+		labeledSeries = append(labeledSeries, map[string]any{"series": metric + "{" + labels + "}", "values": values})
+	}
+	for index, cores := range []int{2, 16} {
+		name := fmt.Sprintf("labeled%d", index)
+		for cpu := range cores {
+			addLabeled("node_cpu_seconds_total", fmt.Sprintf(`node=%q,instance="10.1.0.%d:9100",cpu="%d",job="a",mode="idle"`, name, index+1, cpu), "0 20 40")
+			addLabeled("node_cpu_seconds_total", fmt.Sprintf(`node=%q,instance="10.1.0.%d:9100",cpu="%d",job="a",mode="user"`, name, index+1, cpu), []string{"0 20 40", "0 0 0"}[index])
+			if index == 0 {
+				addLabeled("node_cpu_seconds_total", fmt.Sprintf(`node=%q,instance="10.1.1.%d:9100",cpu="%d",job="b",mode="idle"`, name, index+1, cpu), "0 20 40")
+				addLabeled("node_cpu_seconds_total", fmt.Sprintf(`node=%q,instance="10.1.1.%d:9100",cpu="%d",job="b",mode="user"`, name, index+1, cpu), "0 20 40")
+				addLabeled("node_cpu_seconds_total", fmt.Sprintf(`instance="10.1.2.%d:9100",cpu="%d",job="unlabeled",mode="idle"`, index+1, cpu), "0 20 40")
+				addLabeled("node_cpu_seconds_total", fmt.Sprintf(`instance="10.1.2.%d:9100",cpu="%d",job="unlabeled",mode="user"`, index+1, cpu), "0 20 40")
+			}
+		}
+	}
+	data, err := yaml.Marshal(map[string]any{"evaluation_interval": "20s", "tests": []map[string]any{
+		{"interval": "20s", "input_series": series, "promql_expr_test": expressions},
+		{"interval": "20s", "input_series": labeledSeries, "promql_expr_test": []map[string]any{{
+			"expr":        node.AggregateCpuUtilizationQuery(common.Node, func(q string) string { return "sum(" + q + ")" }),
+			"eval_time":   "40s",
+			"exp_samples": []map[string]any{{"labels": "{}", "value": (2.0 / 18.0) * 100}},
+		}}},
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

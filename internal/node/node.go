@@ -283,7 +283,7 @@ func Metrics() {
 		query = qw.SumQuery.Wrap(`(irate(node_disk_reads_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[` + common.Params.Collection.SampleRateSt + `m]))`)
 		common.DiskTotalOps.GetWorkloadFieldsFunc(query, qw.MetricField, fieldsFunc, common.NodeEntityKind)
 
-		for metric, networkQuery := range common.NetworkWorkloadQueries() {
+		for metric, networkQuery := range common.NetworkWorkloadQueries(qw.ExporterLabel()) {
 			metric.GetWorkloadFieldsFunc(qw.SumQuery.Wrap(networkQuery), qw.MetricField, fieldsFunc, common.NodeEntityKind)
 		}
 
@@ -454,22 +454,22 @@ func UnregisterQueryWrapperExclusion() {
 }
 
 func CpuUtilizationQuery(label model.LabelName) string {
-	busy, cores := cpuUtilizationInputs(string(label))
+	busy, cores := cpuUtilizationInputs(label)
 	return fmt.Sprintf("%s / on (%s) %s * 100", busy, label, cores)
 }
 
-func cpuUtilizationInputs(labels string) (busy, cores string) {
-	busy = fmt.Sprintf(`sum by (%s) (max by (%s, cpu, mode) (irate(node_cpu_seconds_total{mode!="idle"}[%sm])))`,
-		labels, labels, common.Params.Collection.SampleRateSt)
-	cores = fmt.Sprintf(`count by (%s) (max by (%s, cpu) (node_cpu_seconds_total{mode="idle"}))`, labels, labels)
+func cpuUtilizationInputs(label model.LabelName) (busy, cores string) {
+	busy = fmt.Sprintf(`sum by (%s) (max by (%s, cpu, mode) (irate(node_cpu_seconds_total{mode!="idle",%s!=""}[%sm])))`,
+		label, label, label, common.Params.Collection.SampleRateSt)
+	cores = fmt.Sprintf(`count by (%s) (max by (%s, cpu) (node_cpu_seconds_total{mode="idle",%s!=""}))`, label, label, label)
 	return
 }
 
-func AggregateCpuUtilizationQuery(labels string, sum func(string) string) string {
-	busy, cores := cpuUtilizationInputs(labels)
+func AggregateCpuUtilizationQuery(label model.LabelName, sum func(string) string) string {
+	busy, cores := cpuUtilizationInputs(label)
 	// Use the same reporting nodes for busy cores and total cores.
-	return sum(fmt.Sprintf("(%s and on (%s) %s)", busy, labels, cores)) + " / " +
-		sum(fmt.Sprintf("(%s and on (%s) %s)", cores, labels, busy)) + " * 100"
+	return sum(fmt.Sprintf("(%s and on (%s) %s)", busy, label, cores)) + " / " +
+		sum(fmt.Sprintf("(%s and on (%s) %s)", cores, label, busy)) + " * 100"
 }
 
 const (

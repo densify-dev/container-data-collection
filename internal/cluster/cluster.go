@@ -216,12 +216,12 @@ func Metrics() {
 		return
 	}
 
-	query = node.AggregateCpuUtilizationQuery("node,instance", func(q string) string { return "sum(" + q + ")" })
-	common.CpuUtilization.GetWorkload(query, nil, common.ClusterEntityKind)
-
 	for _, qw := range node.GetQueryWrappers(&queryWrappers, queryWrappersMap) {
 		qw.RegisterClusterExclusion()
 		fieldsFunc := qw.FieldsFunc(nil)
+
+		query = node.AggregateCpuUtilizationQuery(qw.ExporterLabel(), func(q string) string { return "sum(" + q + ")" })
+		common.CpuUtilization.GetWorkloadFieldsFunc(query, nil, fieldsFunc, common.ClusterEntityKind)
 
 		query = `sum(node_memory_MemTotal_bytes{} - node_memory_MemFree_bytes{})`
 		common.MemoryBytes.GetWorkloadFieldsFunc(query, nil, fieldsFunc, common.ClusterEntityKind)
@@ -247,7 +247,7 @@ func Metrics() {
 		query = fmtQuery(`sum(sum((irate(node_disk_reads_completed_total{device!~"dm-.*"}[%sm]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[%sm]))) by (%s))`, qw, 2, 1)
 		common.DiskTotalOps.GetWorkloadFieldsFunc(query, nil, fieldsFunc, common.ClusterEntityKind)
 
-		for metric, networkQuery := range common.NetworkWorkloadQueries() {
+		for metric, networkQuery := range common.NetworkWorkloadQueries(qw.ExporterLabel()) {
 			metric.GetWorkloadFieldsFunc(fmt.Sprintf("sum(sum(%s) by (%s))", networkQuery, qw.ExporterLabel()), nil, fieldsFunc, common.ClusterEntityKind)
 		}
 	}
