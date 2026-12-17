@@ -589,10 +589,10 @@ func (h *hpa) merge(metricName, metricTargetType string, metricTargetValue float
 	if !f {
 		names := []string{h.metricName, metricName}
 		h.metricName = common.Join(hpaSeparator, names...)
-		// need to reset type and value
+		// need to reset type
 		h.metricTargetType = common.Empty
-		h.metricTargetValue = common.UnknownValueFloat
 	}
+	h.metricTargetValue = common.UnknownValueFloat
 }
 
 func findHpa(cluster, nsName, hpaName string) (h *hpa, ok bool) {

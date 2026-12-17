@@ -189,6 +189,12 @@ func TestHpaMergeKeepsContainerResourceTargetsSeparate(t *testing.T) {
 	if got := h.targetMetrics[0].String() + hpaSeparator + h.targetMetrics[1].String(); got != "cpu|utilization|40.000###cpu|utilization|90.000" {
 		t.Fatalf("unexpected target metrics: %s", got)
 	}
+	if h.metricTargetValue != common.UnknownValueFloat {
+		t.Fatalf("expected unknown scalar metricTargetValue for multiple targets, got %v", h.metricTargetValue)
+	}
+	if h.metricTargetType != "utilization" {
+		t.Fatalf("expected metricTargetType to remain utilization, got %q", h.metricTargetType)
+	}
 
 	// When Prometheus renames KSM's container label to exported_container, use it over the scrape target container.
 	const exportedHpaName = "exported-container"
