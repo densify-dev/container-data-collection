@@ -35,6 +35,23 @@ func SetCurrentTime() {
 	Step = time.Minute * time.Duration(Params.Collection.SampleRate)
 }
 
+var scrapeLabels = map[string]bool{
+	"__name__":           true,
+	"job":                true,
+	"instance":           true,
+	"namespace":          true,
+	"endpoint":           true,
+	"service":            true,
+	"pod":                true,
+	"container":          true,
+	"prometheus":         true,
+	"prometheus_replica": true,
+}
+
+func IsScrapeLabel(key string) bool {
+	return scrapeLabels[key]
+}
+
 // AddToLabelMap is used to add values to label map used for attributes
 func AddToLabelMap(key string, value string, labelPath map[string]string) {
 	if _, ok := labelPath[key]; !ok {

@@ -153,7 +153,7 @@ type k8sObject struct {
 
 // container is used to hold information related to containers
 type container struct {
-	memory, gpuMemTotal, gpuMemCount,
+	memory,
 	cpuLimit, cpuRequest,
 	memLimit, memRequest,
 	gpuLimit, gpuRequest,
@@ -161,6 +161,9 @@ type container struct {
 	ephemeralStorageLimit, ephemeralStorageRequest int
 	gpuLimitFloat, gpuRequestFloat float64
 	powerState                     powerState
+	powerSampleTime                model.Time
+	resources                      map[*common.WorkloadMetricHolder]*resourceWorkload
+	gpuMemoryByPod                 map[string]*gpuMemoryCapacity
 	containerType                  containerType
 	name                           string
 	gpuModel, gpuSharingStrategy   string
@@ -182,9 +185,11 @@ func (obj *k8sObject) isRunningRelevant() bool {
 type clusterOwnerships map[string]*ownership
 
 type hpaTargetMetric struct {
-	Name  string  `json:"name"`
-	Type  string  `json:"type"`
-	Value float64 `json:"value"`
+	Name      string  `json:"name"`
+	Type      string  `json:"type"`
+	Value     float64 `json:"value"`
+	container string
+	ts        model.Time
 }
 
 func (htm *hpaTargetMetric) String() (s string) {
@@ -229,7 +234,7 @@ type hpa struct {
 	metricTargetValue float64
 	labels            map[string]string
 	targetMetrics     []*hpaTargetMetric
-	workload          [][]model.SamplePair
+	workload          []model.SamplePair
 }
 
 type hpaMap map[string]map[string]map[string]*hpa
@@ -426,8 +431,6 @@ func addContainerAndOwners(cluster string, result model.Matrix) {
 		}
 		obj.containers[containerName] = &container{
 			memory:                  common.UnknownValue,
-			gpuMemTotal:             common.UnknownValue,
-			gpuMemCount:             common.UnknownValue,
 			cpuLimit:                common.UnknownValue,
 			cpuRequest:              common.UnknownValue,
 			memLimit:                common.UnknownValue,
@@ -475,10 +478,28 @@ func getOwnerQuery(metricName string, owned bool) (query string) {
 }
 
 func initContainersQuery(extraLabels ...string) string {
-	return fmt.Sprintf(`max(kube_pod_init_container_info{%s="%s"}) by (%s, %s, %s, %s)`, restartPolicyLabel, always, common.Container, common.Pod, common.Namespace, common.JoinComma(extraLabels...))
+	labels := append([]string{common.Container, common.Pod, common.Namespace}, extraLabels...)
+	return fmt.Sprintf(`max(kube_pod_init_container_info{%s="%s"}) by (%s)`, restartPolicyLabel, always, common.JoinComma(labels...))
+}
+
+func restartsWorkloadBaseQuery(sampleRate uint64, terminatedFilter string) string {
+	return fmt.Sprintf(`max((round(increase(kube_pod_container_status_restarts_total{}[%dm]),1))%s) by (pod,namespace,container) or (max((round(increase(kube_pod_init_container_status_restarts_total{}[%dm]),1))) by (pod,namespace,container) and (%s == 1))`,
+		sampleRate, terminatedFilter, sampleRate, initContainersQuery())
 }
 
 var range5Min *v1.Range
+
+const daemonSetSizeQuery = `max by (namespace,daemonset) (kube_daemonset_status_current_number_scheduled{}) or max by (namespace,daemonset) (kube_daemonset_status_number_available{})`
+
+func containerPowerStateQuery(sampleRate uint64) string {
+	const byUid = "namespace,pod,uid,container"
+	const byContainerId = byUid + ",container_id"
+	regular := fmt.Sprintf(`sum by (%s) (max by (%s) (sum_over_time(kube_pod_container_info{}[%dm]))) - max by (%s) (sum_over_time(kube_pod_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_container_info{}[%dm])/100000)`,
+		byUid, byContainerId, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
+	sidecar := fmt.Sprintf(`sum by (%s) (max by (%s) (sum_over_time(kube_pod_init_container_info{restart_policy="Always"}[%dm]))) - max by (%s) (sum_over_time(kube_pod_init_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_init_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_init_container_info{}[%dm])/100000)`,
+		byUid, byContainerId, sampleRate, byUid, sampleRate, sampleRate, sampleRate)
+	return fmt.Sprintf(`max by (namespace,pod,container) (sgn(%s or %s))`, regular, sidecar)
+}
 
 // Metrics function to collect data related to containers.
 func Metrics() {
@@ -530,50 +551,54 @@ func Metrics() {
 
 	if common.HasDcgmExporter(range5Min) {
 		mh.metric = common.GpuMemoryTotal
-		query = fmt.Sprintf("sum(%s) by (namespace, pod, container, %s, %s)", common.DcgmExporterLabelReplace(common.ExportedLabelsReplace("DCGM_FI_DEV_FB_USED{} + DCGM_FI_DEV_FB_FREE{}")), common.Node, common.ModelName)
+		mh.gpuExporter = common.Dcgm
+		query = fmt.Sprintf("sum(max by (namespace, pod, container, %s, %s, UUID, gpu, GPU_I_ID) (%s)) by (namespace, pod, container, %s, %s)",
+			common.Node, common.ModelName,
+			common.DcgmExporterLabelReplace(common.ExportedLabelsReplace("DCGM_FI_DEV_FB_USED{} + DCGM_FI_DEV_FB_FREE{}")),
+			common.Node, common.ModelName)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 	}
 
-	stsq := fmt.Sprintf(`sgn(sum(sum_over_time(kube_pod_container_info{}[%dm])) by (namespace,pod,container) - max(sum_over_time(kube_pod_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_container_info{}[%dm])/100000) by (namespace,pod,container) or sum(sum_over_time(kube_pod_init_container_info{restart_policy="Always"}[%dm])) by (namespace,pod,container) - max(sum_over_time(kube_pod_init_container_status_terminated{}[%dm]) or sum_over_time(kube_pod_init_container_status_terminated_reason{}[%dm]) or sum_over_time(kube_pod_init_container_info{}[%dm])/100000) by (namespace,pod,container))`,
-		common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate, common.Params.Collection.SampleRate)
+	stsq := containerPowerStateQuery(common.Params.Collection.SampleRate)
 	mh.metric = powerSt
 	query = stsq
 	_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 
 	fstsq := fmt.Sprintf(" unless on (namespace,pod,container) (%s == 0)", stsq)
 	mh.metric = common.Limits
-	query = fmt.Sprintf("sum(kube_pod_container_resource_limits{}%s) by (pod,namespace,container,resource) or sum(kube_pod_init_container_resource_limits{}) by (pod,namespace,container,resource)", fstsq)
+	query = fmt.Sprintf("max(kube_pod_container_resource_limits{}%s) by (pod,namespace,container,resource) or max(kube_pod_init_container_resource_limits{}) by (pod,namespace,container,resource)", fstsq)
 	if n, err = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric); err != nil || n < common.NumClusters() {
 		mh.metric = common.CpuLimit
-		query = fmt.Sprintf("sum(kube_pod_container_resource_limits_cpu_cores{}%s) by (pod,namespace,container)", fstsq)
+		query = fmt.Sprintf("max(kube_pod_container_resource_limits_cpu_cores{}%s) by (pod,namespace,container)", fstsq)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 		mh.metric = common.MemLimit
-		query = fmt.Sprintf("sum(kube_pod_container_resource_limits_memory_bytes{}%s) by (pod,namespace,container)", fstsq)
+		query = fmt.Sprintf("max(kube_pod_container_resource_limits_memory_bytes{}%s) by (pod,namespace,container)", fstsq)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 	}
 
 	mh.metric = common.Requests
-	query = fmt.Sprintf("sum(kube_pod_container_resource_requests{}%s) by (pod,namespace,container,resource) or sum(kube_pod_init_container_resource_requests{}) by (pod,namespace,container,resource)", fstsq)
+	query = fmt.Sprintf("max(kube_pod_container_resource_requests{}%s) by (pod,namespace,container,resource) or max(kube_pod_init_container_resource_requests{}) by (pod,namespace,container,resource)", fstsq)
 	if n, err = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric); err != nil || n < common.NumClusters() {
 		mh.metric = common.CpuRequest
-		query = fmt.Sprintf("sum(kube_pod_container_resource_requests_cpu_cores{}%s) by (pod,namespace,container)", fstsq)
+		query = fmt.Sprintf("max(kube_pod_container_resource_requests_cpu_cores{}%s) by (pod,namespace,container)", fstsq)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 		mh.metric = common.MemRequest
-		query = fmt.Sprintf("sum(kube_pod_container_resource_requests_memory_bytes{}%s) by (pod,namespace,container)", fstsq)
+		query = fmt.Sprintf("max(kube_pod_container_resource_requests_memory_bytes{}%s) by (pod,namespace,container)", fstsq)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 	}
 
 	if common.HasKubexGpuExporter(range5Min) {
 		mh.metric = common.GpuMemoryTotal
+		mh.gpuExporter = common.KubexGpu
 		query = fmt.Sprintf("(%s / %d)", makeKubexGpuQuery("kubex_gpu_container_memory_total_bytes", common.Sum, 0, common.Node, common.GpuModel), common.Mib)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 
 		// need to get limits & requests using specific queries
 		mh.metric = common.GpuRequest
-		query = fmt.Sprintf("max(%s%s) by (pod,namespace,container,gpu_allocation_type)", common.ExportedLabelsReplace("kubex_gpu_container_requests{}"), fstsq)
+		query = fmt.Sprintf("max(%s%s) by (pod,namespace,container,node,gpu_allocation_type)", common.ExportedLabelsReplace("kubex_gpu_container_requests{}"), fstsq)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 		mh.metric = common.GpuLimit
-		query = fmt.Sprintf("max(%s%s) by (pod,namespace,container,gpu_allocation_type)", common.ExportedLabelsReplace("kubex_gpu_container_limits{}"), fstsq)
+		query = fmt.Sprintf("max(%s%s) by (pod,namespace,container,node,gpu_allocation_type)", common.ExportedLabelsReplace("kubex_gpu_container_limits{}"), fstsq)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 	}
 
@@ -588,7 +613,7 @@ func Metrics() {
 	_, _ = common.CollectAndProcessMetric(query, range5Min, pth.getObjectMetricString)
 
 	mh.metric = restarts
-	query = `sum(kube_pod_container_status_restarts_total{}) by (pod,namespace,container) or sum(kube_pod_init_container_status_restarts_total{}) by (pod,namespace,container)`
+	query = `max(kube_pod_container_status_restarts_total{}) by (pod,namespace,container) or max(kube_pod_init_container_status_restarts_total{}) by (pod,namespace,container)`
 	_, _ = common.CollectAndProcessMetric(query, range5Min, mh.getContainerMetric)
 
 	mh.metric = createTime
@@ -607,7 +632,10 @@ func Metrics() {
 	query = `kube_namespace_annotations{}`
 	_, _ = common.CollectAndProcessMetric(query, range5Min, getNamespaceMetricString)
 	// this is min as want to know what the most restrictive quota is if there are multiple.
-	query = `min(kube_resourcequota{type="hard"}) by (resource, namespace)`
+	query = `min by (resource,namespace) (kube_resourcequota{type="hard",resource=~"limits[.](cpu|memory)"})` +
+		` or label_replace(min by (namespace) (kube_resourcequota{type="hard",resource=~"cpu|requests[.]cpu"}), "resource", "requests.cpu", "resource", "^$")` +
+		` or label_replace(min by (namespace) (kube_resourcequota{type="hard",resource=~"memory|requests[.]memory"}), "resource", "requests.memory", "resource", "^$")` +
+		` or label_replace((min by (namespace) (kube_resourcequota{type="hard",resource="pods"}) or min by (namespace) (kube_resourcequota{type="hard",resource="count/pods"})), "resource", "pods", "resource", "^$")`
 	_, _ = common.CollectAndProcessMetric(query, range5Min, getNamespaceLimits)
 
 	// deployment metrics
@@ -726,7 +754,7 @@ func Metrics() {
 	var totals int
 	for _, th := range hpaTypeHolders {
 		hmh := &hpaMetricHolder{objectMetricHolder: &objectMetricHolder{typeHolder: th}}
-		query = fmt.Sprintf("%s%s * on (namespace, %s) group_left (%s, %s) %s%s",
+		query = fmt.Sprintf("%s%s * on (namespace, %[3]s) group_left (%[4]s, %[5]s) (max by (namespace, %[3]s, %[4]s, %[5]s) (%[6]s%[7]s))",
 			hmh.query(spec, target, common.Metric), common.Braces, th.getTypeLabelName(),
 			strKind, strName, hmh.query(common.InfoSt), common.Braces)
 		_, _ = common.CollectAndProcessMetric(query, range5Min, hmh.getHpa)
@@ -743,29 +771,34 @@ func Metrics() {
 	common.DebugLogObjectMemStats(common.CurrentSizeName)
 	mh.metric = common.CurrentSizeName
 	omh.typeHolder = rsth
-	query = `kube_replicaset_spec_replicas{}`
+	query = `max by (namespace,replicaset) (kube_replicaset_spec_replicas{})`
 	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetric)
-	query = `max(max(kube_replicaset_spec_replicas{}) by (namespace,replicaset) * on (namespace,replicaset) group_right max(kube_replicaset_owner{}) by (namespace, replicaset, owner_kind, owner_name)) by (namespace, owner_kind, owner_name)`
+	const replicaSetSizeByOwner = `max(max by (namespace,replicaset) (kube_replicaset_spec_replicas{}) * on (namespace,replicaset) group_right max by (namespace,replicaset,owner_kind,owner_name) (kube_replicaset_owner%s)) by (namespace,owner_kind,owner_name)`
+	omh.typeHolder = dth
+	deploymentFallback := common.LabelReplace(fmt.Sprintf(replicaSetSizeByOwner, `{owner_kind="Deployment"}`), common.Deployment, ownerName, common.HasValue)
+	query = `max by (namespace,deployment) (kube_deployment_spec_replicas{}) or max by (namespace,deployment) (` + deploymentFallback + ")"
+	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetric)
+	query = fmt.Sprintf(replicaSetSizeByOwner, `{owner_kind!="Deployment"}`)
 	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetricByOwnerKind)
 	omh.typeHolder = rcth
-	query = `kube_replicationcontroller_spec_replicas{}`
+	query = `max by (namespace,replicationcontroller) (kube_replicationcontroller_spec_replicas{})`
 	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetric)
 	_, _ = common.CollectAndProcessMetric(replicationControllerOwnerSizeQuery, range5Min, omh.getObjectMetricByOwnerKind)
 	omh.typeHolder = dsth
-	query = `kube_daemonset_status_number_available{}`
+	query = daemonSetSizeQuery
 	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetric)
 	omh.typeHolder = ssth
-	query = `kube_statefulset_replicas{}`
+	query = `max by (namespace,statefulset) (kube_statefulset_replicas{})`
 	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetric)
 	omh.typeHolder = jth
-	jczsq := fmt.Sprintf("max_over_time(kube_job_spec_parallelism{}[%dm]) and (max_over_time(kube_job_status_active{}[%dm]) == 1)", common.Params.Collection.SampleRate, common.Params.Collection.SampleRate)
+	jczsq := fmt.Sprintf("max by (namespace,job_name) (max_over_time(kube_job_spec_parallelism{}[%dm])) and (max by (namespace,job_name) (max_over_time(kube_job_status_active{}[%dm])) > 0)", common.Params.Collection.SampleRate, common.Params.Collection.SampleRate)
 	query = jczsq
 	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetric)
-	query = fmt.Sprintf("max(max(%s) by (namespace,job_name) * on (namespace,job_name) group_right max(kube_job_owner{}) by (namespace, job_name, owner_kind, owner_name)) by (namespace, owner_kind, owner_name)", jczsq)
+	query = fmt.Sprintf("max((%s) * on (namespace,job_name) group_right max(kube_job_owner{}) by (namespace, job_name, owner_kind, owner_name)) by (namespace, owner_kind, owner_name)", jczsq)
 	_, _ = common.CollectAndProcessMetric(query, range5Min, omh.getObjectMetricByOwnerKind)
 
+	writeResourceWorkloads()
 	containerWorkloadWriters.CloseAndClearWorkloadWriters(common.ContainerEntityKind)
-	clear(written)
 
 	writeConfig()
 	writeAttributes()
@@ -824,8 +857,7 @@ func Metrics() {
 	wq.hasSuffix = false
 	wq.aggregators = map[string]string{common.Sum: common.Empty}
 	wq.aggregatorNames = map[string]string{common.Sum: common.Max}
-	wq.baseQuery = fmt.Sprintf(`max((round(increase(kube_pod_container_status_restarts_total{}[%dm]),1))%s) by (instance,pod,namespace,container) or (max((round(increase(kube_pod_init_container_status_restarts_total{}[%dm]),1))) by (instance,pod,namespace,container) and (%s == 1))`,
-		common.Params.Collection.SampleRate, fstsq, common.Params.Collection.SampleRate, initContainersQuery(common.Instance))
+	wq.baseQuery = restartsWorkloadBaseQuery(common.Params.Collection.SampleRate, fstsq)
 	getWorkload(wq)
 
 	spmxr := &hpaWorkloadQuery{
@@ -955,25 +987,26 @@ type gpuWorkloadQuery struct {
 }
 
 func makeGpuWorkloadQueries(sampleRate uint64) []*gpuWorkloadQuery {
+	dcgmMemoryUsed := dcgmContainerMetric("DCGM_FI_DEV_FB_USED{}", common.Sum)
+	dcgmMemoryTotal := dcgmContainerMetric("DCGM_FI_DEV_FB_USED{} + DCGM_FI_DEV_FB_FREE{}", common.Sum)
+	const podContainer = "namespace,pod,container"
 	return []*gpuWorkloadQuery{
 		{
 			metricName: common.CamelCase(common.Gpu, common.Utilization),
 			baseQuery: map[string]string{
-				common.Dcgm:     "DCGM_FI_DEV_GPU_UTIL{}",
+				common.Dcgm:     dcgmContainerMetric("DCGM_FI_DEV_GPU_UTIL{} <= 100", common.Avg),
 				common.KubexGpu: makeKubexGpuQuery("kubex_gpu_container_sm_utilization_percent_seconds_total", common.Avg, sampleRate),
 			},
-			queryFunc: map[string]func(string) string{
-				common.Dcgm: common.SafeUtilizationQuery,
-			},
 			useSubquery: map[string]bool{
+				common.Dcgm:     true,
 				common.KubexGpu: true,
 			},
 		},
 		{
 			metricName: common.CamelCase(common.Gpu, common.Utilization, common.Gpus),
 			baseQuery: map[string]string{
-				common.Dcgm:     common.DcgmPercentQuerySuffix("kube_pod_container_resource_requests", common.Namespace, common.Pod, common.Container),
-				common.KubexGpu: common.ExportedPercentQuerySuffix("kubex_gpu_container_requests", nil, common.Namespace, common.Pod, common.Container),
+				common.Dcgm:     ` * on (` + podContainer + `) max by (` + podContainer + `) (kube_pod_container_resource_requests{resource="` + common.NvidiaGpuResource + `"}) / 100`,
+				common.KubexGpu: ` * on (` + podContainer + `) max by (` + podContainer + `) (` + common.ExportedLabelsReplace("kubex_gpu_container_requests{}") + `) / 100`,
 			},
 			appendToPrevious: true,
 			useSubquery: map[string]bool{
@@ -983,7 +1016,7 @@ func makeGpuWorkloadQueries(sampleRate uint64) []*gpuWorkloadQuery {
 		{
 			metricName: common.CamelCase(common.Gpu, common.Mem, common.Utilization),
 			baseQuery: map[string]string{
-				common.Dcgm:     "(100 * DCGM_FI_DEV_FB_USED{} / (DCGM_FI_DEV_FB_USED{} + DCGM_FI_DEV_FB_FREE{}))",
+				common.Dcgm:     "(100 * " + dcgmMemoryUsed + " / (" + dcgmMemoryTotal + " > 0))",
 				common.KubexGpu: makeKubexGpuQuery("kubex_gpu_container_memory_footprint_percent", common.Avg, 0),
 			},
 			useSubquery: map[string]bool{
@@ -994,24 +1027,31 @@ func makeGpuWorkloadQueries(sampleRate uint64) []*gpuWorkloadQuery {
 		{
 			metricName: common.CamelCase(common.Gpu, common.Mem, common.Used),
 			baseQuery: map[string]string{
-				common.Dcgm:     "DCGM_FI_DEV_FB_USED{}",
-				common.KubexGpu: common.ExportedLabelsReplace("kubex_gpu_container_memory_bytes{}"),
+				common.Dcgm:     dcgmMemoryUsed,
+				common.KubexGpu: makeKubexGpuQuery("kubex_gpu_container_memory_bytes", common.Sum, 0),
 			},
 			queryFunc: map[string]func(string) string{
 				common.KubexGpu: toMib,
 			},
 			useSubquery: map[string]bool{
+				common.Dcgm:     true,
 				common.KubexGpu: true,
 			},
 		},
 		{
 			metricName: common.CamelCase(common.Gpu, common.Power, common.Usage),
 			baseQuery: map[string]string{
-				common.Dcgm: "DCGM_FI_DEV_POWER_USAGE{}",
+				common.Dcgm: dcgmContainerMetric("DCGM_FI_DEV_POWER_USAGE{}", common.Sum),
 				// cannot map the power usage to a specific process
 			},
+			useSubquery: map[string]bool{common.Dcgm: true},
 		},
 	}
+}
+
+func dcgmContainerMetric(query, aggregation string) string {
+	return aggregation + " by (namespace,pod,container) (max by (namespace,pod,container,UUID,gpu,GPU_I_ID) (" +
+		common.ExportedLabelsReplace(query) + "))"
 }
 
 func makeKubexGpuQuery(metric string, agg string, sampleRate uint64, extraLabels ...string) string {
@@ -1029,50 +1069,48 @@ func makeKubexGpuQuery(metric string, agg string, sampleRate uint64, extraLabels
 
 var aggregators = []string{common.Avg, common.Max}
 
-var dqg = &common.GpuQueryGenerator{
-	DcgmLabelReplace:     true,
-	ExportedLabelReplace: true,
-}
-
-var kqg = &common.GpuQueryGenerator{}
-
-var gqgs = map[string]*common.GpuQueryGenerator{
-	common.Dcgm:     dqg,
-	common.KubexGpu: kqg,
-}
-
 func toMib(q string) string {
 	return fmt.Sprintf("(%s / %d)", q, common.Mib)
 }
 
+const gpuExporterExclusionName = "exclude-by-gpu-exporter"
+
 func getGpuWorkloads(range5Min *v1.Range, wq *workloadQuery, sampleRate uint64) {
-	ge := common.DetermineGpuExporter(range5Min)
-	gqg := gqgs[ge]
-	if gqg == nil {
+	exporters := common.ActiveGpuExporters(range5Min)
+	if len(exporters) == 0 {
 		return
 	}
+	gqg := common.GpuQueryGenerator{}
 	gpuWorkloadQueries := makeGpuWorkloadQueries(sampleRate)
 	wq.aggregatorAsSuffix = true
-	for _, agg := range aggregators {
-		for _, gwq := range gpuWorkloadQueries {
-			baseQuery := gwq.baseQuery[ge]
-			if baseQuery == common.Empty {
-				continue
+	defer func() {
+		wq.aggregatorAsSuffix = false
+		common.UnregisterClusterQueryExclusion(gpuExporterExclusionName)
+	}()
+	for _, ge := range exporters {
+		activeExporter := ge
+		common.RegisterClusterQueryExclusion(gpuExporterExclusionName, func(cluster, _ string) bool {
+			return cluster != common.Empty && common.GetGpuExporterType(range5Min, cluster) != activeExporter
+		})
+		for _, agg := range aggregators {
+			for _, gwq := range gpuWorkloadQueries {
+				baseQuery := gwq.baseQuery[ge]
+				if baseQuery == common.Empty {
+					continue
+				}
+				wq.metricName = gwq.metricName
+				if gwq.appendToPrevious {
+					wq.baseQuery += baseQuery
+				} else {
+					gqg.F = gwq.queryFunc[ge]
+					gqg.UseSubquery = gwq.useSubquery[ge]
+					wq.baseQuery = gqg.GpuAggOverTimeQuery(baseQuery, agg)
+				}
+				wq.aggregators = map[string]string{agg: common.Empty}
+				getWorkload(wq)
 			}
-			wq.metricName = gwq.metricName
-			if gwq.appendToPrevious {
-				wq.baseQuery += baseQuery
-			} else {
-				gqg.F = gwq.queryFunc[ge]
-				gqg.UseSubquery = gwq.useSubquery[ge]
-				wq.baseQuery = gqg.GpuAggOverTimeQuery(baseQuery, agg)
-			}
-			wq.aggregators = map[string]string{agg: common.Empty}
-			getWorkload(wq)
 		}
 	}
-	// restore the default
-	wq.aggregatorAsSuffix = false
 }
 
 const (

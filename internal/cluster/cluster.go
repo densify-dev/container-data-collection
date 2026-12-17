@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"fmt"
+	"math"
 	"os"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
@@ -60,9 +61,9 @@ func (cmh *clusterMetricHolder) getClusterMetric(clusterName string, result mode
 				cl.cpuRequest = common.IntMCores(value)
 			}
 		case common.CpuLimit:
-			cl.cpuLimit = int(value)
+			cl.cpuLimit = int(math.Round(value))
 		case common.CpuRequest:
-			cl.cpuRequest = int(value)
+			cl.cpuRequest = int(math.Round(value))
 		case common.MemLimit:
 			cl.memLimit = int(value)
 		case common.MemRequest:
@@ -206,7 +207,7 @@ func Metrics() {
 	writeConfig()
 	writeAttributes()
 
-	common.GetConditionalMetricsWorkload(indicators, common.Requests, map[string][]model.LabelName{common.Empty: nil}, common.ClusterEntityKind, common.Metric)
+	common.GetConditionalMetricsWorkload(indicators, common.Requests, map[string][]model.LabelName{common.Empty: nil}, common.ClusterEntityKind, common.Metric, nil)
 
 	// bail out if detected that Prometheus Node Exporter metrics are not present for any cluster
 	if !common.HasNodeExporter(range5Min) {
@@ -216,61 +217,25 @@ func Metrics() {
 	}
 
 	for _, qw := range node.GetQueryWrappers(&queryWrappers, queryWrappersMap) {
+		qw.RegisterClusterExclusion()
+		fieldsFunc := qw.FieldsFunc(nil)
 
-		query = fmtQuery(`avg(sum(irate(node_cpu_seconds_total{mode!="idle"}[%sm])) by (%s) / on (%s) group_left count(node_cpu_seconds_total{mode="idle"}) by (%s) *100)`, qw, 1, 3)
-		common.CpuUtilization.GetWorkload(query, nil, common.ClusterEntityKind)
+		query = node.AggregateCpuUtilizationQuery(qw.ExporterLabel(), func(q string) string { return "sum(" + q + ")" })
+		common.CpuUtilization.GetWorkloadFieldsFunc(query, nil, fieldsFunc, common.ClusterEntityKind)
 
-		query = `sum(node_memory_MemTotal_bytes{} - node_memory_MemFree_bytes{})`
-		common.MemoryBytes.GetWorkload(query, nil, common.ClusterEntityKind)
+		query = fmt.Sprintf("sum(%s)", node.MemUsedQuery(qw.ExporterLabel()))
+		common.MemoryBytes.GetWorkloadFieldsFunc(query, nil, fieldsFunc, common.ClusterEntityKind)
 
-		query = fmt.Sprintf("sum(%s)", node.GetMemActualQuery())
-		common.MemoryActualWorkload.GetWorkload(query, nil, common.ClusterEntityKind)
+		query = fmt.Sprintf("sum(%s)", node.MemActualQuery(qw.ExporterLabel()))
+		common.MemoryActualWorkload.GetWorkloadFieldsFunc(query, nil, fieldsFunc, common.ClusterEntityKind)
 
-		query = fmtQuery(`sum(sum(irate(node_disk_read_bytes_total{device!~"dm-.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.DiskReadBytes.GetWorkload(query, nil, common.ClusterEntityKind)
+		for metric, diskQuery := range common.DiskWorkloadQueries(qw.ExporterLabel()) {
+			metric.GetWorkloadFieldsFunc(fmt.Sprintf("sum(sum(%s) by (%s))", diskQuery, qw.ExporterLabel()), nil, fieldsFunc, common.ClusterEntityKind)
+		}
 
-		query = fmtQuery(`sum(sum(irate(node_disk_written_bytes_total{device!~"dm-.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.DiskWriteBytes.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_disk_read_bytes_total{device!~"dm-.*"}[%sm]) + irate(node_disk_written_bytes_total{device!~"dm-.*"}[%sm])) by (%s))`, qw, 2, 1)
-		common.DiskTotalBytes.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_disk_reads_completed_total{device!~"dm-.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.DiskReadOps.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_disk_writes_completed_total{device!~"dm-.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.DiskWriteOps.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum((irate(node_disk_reads_completed_total{device!~"dm-.*"}[%sm]) + irate(node_disk_writes_completed_total{device!~"dm-.*"}[%sm]))) by (%s))`, qw, 2, 1)
-		common.DiskTotalOps.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_network_receive_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.NetReceivedBytes.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_network_transmit_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.NetSentBytes.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_network_transmit_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm]) + irate(node_network_receive_bytes_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm])) by (%s))`, qw, 2, 1)
-		common.NetTotalBytes.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_network_receive_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.NetReceivedPackets.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_network_transmit_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm])) by (%s))`, qw, 1, 1)
-		common.NetSentPackets.GetWorkload(query, nil, common.ClusterEntityKind)
-
-		query = fmtQuery(`sum(sum(irate(node_network_transmit_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm]) + irate(node_network_receive_packets_total{device!~"veth.*|docker.*|cilium.*|lxc.*"}[%sm])) by (%s))`, qw, 2, 1)
-		common.NetTotalPackets.GetWorkload(query, nil, common.ClusterEntityKind)
+		for metric, networkQuery := range common.NetworkWorkloadQueries(qw.ExporterLabel()) {
+			metric.GetWorkloadFieldsFunc(fmt.Sprintf("sum(sum(%s) by (%s))", networkQuery, qw.ExporterLabel()), nil, fieldsFunc, common.ClusterEntityKind)
+		}
 	}
-}
-
-func fmtQuery(queryFmt string, qw *node.QueryWrapper, numSampleRate, numLabel int) string {
-	s := make([]any, numSampleRate+numLabel)
-	for i := 0; i < numSampleRate; i++ {
-		s[i] = common.Params.Collection.SampleRateSt
-	}
-	for i := 0; i < numLabel; i++ {
-		s[numSampleRate+i] = qw.MetricField[0]
-	}
-	return fmt.Sprintf(queryFmt, s...)
+	node.UnregisterQueryWrapperExclusion()
 }

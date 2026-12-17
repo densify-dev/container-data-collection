@@ -6,6 +6,7 @@ import (
 )
 
 const (
+	gpuTotalMetric = "gpuTotal"
 	// GKE consts
 	cloud       = "cloud"
 	google      = "google"
@@ -14,6 +15,8 @@ const (
 	shared      = "shared"
 	clients     = "clients"
 	per         = "per"
+	partition   = "partition"
+	migSingle   = "single"
 	// Nvidia consts
 	nvidiaPciVendorId = "pci_10de"
 	present           = "present"
@@ -64,10 +67,11 @@ type gkeGpuData struct {
 	modelName        string
 	sharingStrategy  string
 	maxSharedClients int
+	partitionSize    string
 }
 
 func (g *gkeGpuData) hasData() bool {
-	return g.modelName != common.Empty || g.sharingStrategy != common.Empty || g.maxSharedClients > 0
+	return g.modelName != common.Empty || g.sharingStrategy != common.Empty || g.maxSharedClients > 0 || g.partitionSize != common.Empty
 }
 
 func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
@@ -75,6 +79,7 @@ func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
 	common.SetLabelValue(cluster, &ggd.modelName, gpuLabels, getLabelName(gke, false, accelerator))
 	common.SetLabelValue(cluster, &ggd.sharingStrategy, gpuLabels, getLabelName(gke, true, sharing, strategy))
 	common.SetLabelValue(cluster, &ggd.maxSharedClients, gpuLabels, getLabelName(gke, false, common.Max, shared, clients, per, common.Gpu))
+	common.SetLabelValue(cluster, &ggd.partitionSize, gpuLabels, getLabelName(gke, true, partition, common.Size))
 	var nvidiaGpuPresent bool
 	common.SetLabelValue(cluster, &nvidiaGpuPresent, gpuLabels, getLabelName(common.Nvidia, true, present))
 	if !nvidiaGpuPresent {
@@ -85,7 +90,13 @@ func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
 			if n.gpuSharingStrategy == mps {
 				n.gpuMpsCapable = true
 			}
-			n.gpuReplicas = ggd.maxSharedClients
+			if ggd.maxSharedClients > 0 {
+				n.gpuReplicas = ggd.maxSharedClients
+			}
+			if ggd.partitionSize != common.Empty {
+				n.gpuMigCapable = true
+				n.gpuMigStrategy = migSingle
+			}
 		}
 		return
 	}
@@ -93,11 +104,15 @@ func applyGpuLabels(cluster string, n *node, gpuLabels map[string]string) {
 	common.SetLabelValue(cluster, &n.gpuModel, gpuLabels, getLabelName(common.Nvidia, true, product))
 	common.SetLabelValue(cluster, &n.gpuTotal, gpuLabels, getLabelName(common.Nvidia, true, common.Count))
 	common.SetLabelValue(cluster, &n.gpuReplicas, gpuLabels, getLabelName(common.Nvidia, true, common.Replicas))
-	common.SetLabelValue(cluster, &n.gpuMemTotal, gpuLabels, getLabelName(common.Nvidia, true, common.Memory))
+	common.SetLabelValue(cluster, &n.gpuMemPerDevice, gpuLabels, getLabelName(common.Nvidia, true, common.Memory))
 	common.SetLabelValue(cluster, &n.gpuSharingStrategy, gpuLabels, getLabelName(common.Nvidia, true, sharing, strategy))
 	common.SetLabelValue(cluster, &n.gpuMigCapable, gpuLabels, getLabelName(common.Nvidia, false, mig, capable))
 	if n.gpuMigCapable {
 		common.SetLabelValue(cluster, &n.gpuMigStrategy, gpuLabels, getLabelName(common.Nvidia, false, mig, strategy))
+	}
+	if ggd.partitionSize != common.Empty && n.gpuMigStrategy == common.Empty {
+		n.gpuMigCapable = true
+		n.gpuMigStrategy = migSingle
 	}
 	common.SetLabelValue(cluster, &n.gpuMpsCapable, gpuLabels, getLabelName(common.Nvidia, false, mps, capable))
 	common.SetLabelValue(cluster, &n.gpuVgpuPresent, gpuLabels, getLabelName(common.Nvidia, false, vgpu, present))
@@ -111,4 +126,50 @@ func getLabelName(labelProvider string, includeGpu bool, elements ...string) str
 	return common.SnakeCase(append(prefixComponents[labelProvider][includeGpu], elements...)...)
 }
 
-var GpuPercentQuerySuffix = common.DcgmPercentQuerySuffix("kube_node_status_allocatable", common.Node)
+func (n *node) setGpuCounts() {
+	gpuSlots := n.gpuCapacity
+	if gpuSlots <= 0 {
+		gpuSlots = n.gpuAllocatable
+	}
+	if gpuSlots <= 0 {
+		return
+	}
+	migEnabled := n.gpuMigStrategy != "" && n.gpuMigStrategy != "none"
+	// Replicas is a per-device factor, not the node-wide number of GPU slots.
+	if n.gpuTotal == common.UnknownValue && n.gpuReplicas > 0 && gpuSlots%n.gpuReplicas == 0 {
+		n.gpuTotal = gpuSlots / n.gpuReplicas
+	}
+	if n.gpuReplicas == common.UnknownValue && !migEnabled && n.gpuTotal > 0 && gpuSlots >= n.gpuTotal && gpuSlots%n.gpuTotal == 0 {
+		n.gpuReplicas = gpuSlots / n.gpuTotal
+	}
+	if n.gpuTotal == common.UnknownValue && n.gpuSharingStrategy == "" && !migEnabled {
+		n.gpuTotal = gpuSlots
+		if n.gpuReplicas == common.UnknownValue && n.gpuVendor != "" {
+			n.gpuReplicas = 1
+		}
+	}
+}
+
+func dcgmDeviceMetric(query string) string {
+	return "max by (node, UUID, gpu, GPU_I_ID) (" + common.DcgmExporterLabelReplace(query) + ")"
+}
+
+func (n *node) applyGpuMemoryLabel() {
+	if n.gpuMemPerDevice > 0 && n.gpuTotal > 0 {
+		n.gpuMemTotal = n.gpuMemPerDevice * n.gpuTotal
+	}
+}
+
+func dcgmNodeMemoryQuery() string {
+	const perGPU = "sum by (node, UUID, gpu) "
+	physical := perGPU + "(" + dcgmDeviceMetric(`DCGM_FI_DEV_FB_USED{GPU_I_ID=""} + DCGM_FI_DEV_FB_FREE{GPU_I_ID=""}`) + ")"
+	instances := perGPU + "(" + dcgmDeviceMetric(`DCGM_FI_DEV_FB_USED{GPU_I_ID!=""} + DCGM_FI_DEV_FB_FREE{GPU_I_ID!=""}`) + ")"
+	// Prefer the physical GPU's capacity when it and its MIG slices are both exported.
+	return "sum by (node) (" + physical + " or " + instances + ")"
+}
+
+func GpuUtilizationInDevicesQuery() string {
+	physical := "max by (node, UUID, gpu) (" + dcgmDeviceMetric(`DCGM_FI_DEV_GPU_UTIL{GPU_I_ID=""} <= 100`) + ")"
+	instances := "avg by (node, UUID, gpu) (" + dcgmDeviceMetric(`DCGM_FI_DEV_GPU_UTIL{GPU_I_ID!=""} <= 100`) + ")"
+	return "sum by (node) (" + physical + " or " + instances + ") / 100"
+}

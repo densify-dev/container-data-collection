@@ -27,6 +27,9 @@ func main() {
 	}
 	common.InitLogs()
 	common.LogAll(1, common.Info, "Container data collection version %s", common.Version)
+	if common.Params.Collection.HistoryInt > 1 {
+		common.LogAll(1, common.Warn, "collection.history=%d is ignored; each run collects a single configured interval", common.Params.Collection.HistoryInt)
+	}
 	if upCount := common.CheckPrometheusUp(); upCount == 0 {
 		common.LogAll(1, common.Warn, "Prometheus server is up but reports no `up` metrics with value 1 for any scrape config, please verify it is actually scraping / collecting data")
 	} else {

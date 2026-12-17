@@ -3,6 +3,7 @@ package nodegroup
 import (
 	"cmp"
 	"fmt"
+	"strings"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
@@ -107,7 +108,10 @@ func determineLabelFeatures(promRange *v1.Range) (err error) {
 }
 
 func labelNameCmp(lna, lnb model.LabelName) int {
-	return cmp.Compare(GetProviderType(lna), GetProviderType(lnb))
+	if order := cmp.Compare(GetProviderType(lna), GetProviderType(lnb)); order != 0 {
+		return order
+	}
+	return strings.Compare(string(lna), string(lnb))
 }
 
 var allLabelNames = make(map[model.LabelName]bool)
@@ -135,6 +139,7 @@ func detectNameLabel(cluster string, result model.Matrix) {
 			for j := 0; j < i; j++ {
 				if allowed = allowedLowerLabelsProviders[GetProviderType(lns[j])][GetProviderType(lns[i])]; allowed {
 					allowedLabels = append(allowedLabels, lns[i])
+					break
 				}
 			}
 		}

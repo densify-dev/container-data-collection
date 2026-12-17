@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"github.com/densify-dev/container-data-collection/internal/common"
 	"github.com/densify-dev/container-data-collection/internal/kubernetes"
@@ -102,8 +101,8 @@ func (peep *ProcessExitEventProvider) TimeAndValues(value *model.SamplePair) *co
 	}
 }
 
-func (peep *ProcessExitEventProvider) CalculateRange(historyInterval int) *v1.Range {
-	peep.PromRange = common.TimeRangeForIntervals(time.Duration(historyInterval), 1, common.ApiQueryRange)
+func (peep *ProcessExitEventProvider) CalculateRange() *v1.Range {
+	peep.PromRange = common.TimeRangeForStep(1, common.ApiQueryRange)
 	return peep.PromRange
 }
 

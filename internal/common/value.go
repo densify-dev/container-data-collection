@@ -2,6 +2,7 @@ package common
 
 import (
 	"hash/fnv"
+	"math"
 	"strconv"
 
 	"github.com/prometheus/common/model"
@@ -29,7 +30,7 @@ func IntMiB[N Number](n N) int {
 }
 
 func IntMCores[N Number](n N) int {
-	return int(MCores(n))
+	return int(math.Round(MCores(float64(n))))
 }
 
 func LastValue(ss *model.SampleStream) float64 {
@@ -39,6 +40,13 @@ func LastValue(ss *model.SampleStream) float64 {
 func LastSampleValue(ss *model.SampleStream) (value model.SampleValue) {
 	if len(ss.Values) > 0 {
 		value = ss.Values[len(ss.Values)-1].Value
+	}
+	return
+}
+
+func LastTimestamp(ss *model.SampleStream) (ts model.Time) {
+	if len(ss.Values) > 0 {
+		ts = ss.Values[len(ss.Values)-1].Timestamp
 	}
 	return
 }

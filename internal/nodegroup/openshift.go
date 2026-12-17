@@ -49,8 +49,9 @@ const (
 )
 
 var (
-	openshiftCoreQueryFmt = fmt.Sprintf(nodeMachineSetQueryFormat, NodeInfoMetric, common.DefaultFmt, common.Node,
-		randomSuffixLength, randomSuffixLength, common.DefaultFmt, common.DefaultFmt, maxPrefixLength, randomSuffixLength)
+	openshiftCoreQueryFmt = "max by (node, " + common.DefaultFmt + ") (" +
+		fmt.Sprintf(nodeMachineSetQueryFormat, NodeInfoMetric, common.DefaultFmt, common.Node,
+			randomSuffixLength, randomSuffixLength, common.DefaultFmt, common.DefaultFmt, maxPrefixLength, randomSuffixLength) + ")"
 )
 
 func determineOpenshiftFeatures(promRange *v1.Range) (err error) {

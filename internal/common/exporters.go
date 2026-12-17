@@ -233,19 +233,38 @@ func GetGpuExporters(range5Min *v1.Range) map[string][]string {
 
 var gpuExportersOrdered = []string{KubexGpu, Dcgm}
 
-func DetermineGpuExporter(range5Min *v1.Range) (s string) {
-	ges := GetGpuExporters(range5Min)
+// ActiveGpuExporters returns the ordered GPU exporter types that are the primary
+// exporter for at least one cluster.
+func ActiveGpuExporters(range5Min *v1.Range) []string {
+	DetermineExporters(range5Min)
+	return activeGpuExporters()
+}
+
+func activeGpuExporters() (exporters []string) {
 	for _, ge := range gpuExportersOrdered {
-		if len(ges[ge]) > 0 {
-			s = ge
-			break
+		for _, cluster := range gpuExporters[ge] {
+			if getGpuExporterType(cluster) == ge {
+				exporters = append(exporters, ge)
+				break
+			}
 		}
 	}
 	return
 }
 
-func GetGpuExporterType(range5Min *v1.Range, cluster string) (s string) {
+func DetermineGpuExporter(range5Min *v1.Range) (s string) {
+	if exporters := ActiveGpuExporters(range5Min); len(exporters) > 0 {
+		s = exporters[0]
+	}
+	return
+}
+
+func GetGpuExporterType(range5Min *v1.Range, cluster string) string {
 	DetermineExporters(range5Min)
+	return getGpuExporterType(cluster)
+}
+
+func getGpuExporterType(cluster string) (s string) {
 	if kubexGpuExporterIndicators[cluster] {
 		s = KubexGpu
 	} else if dcgmExporterIndicators[cluster] {

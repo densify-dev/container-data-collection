@@ -59,8 +59,12 @@ func writeConf(name string, cluster map[string]*namespace) {
 					return
 				}
 				gpuMemTotal := common.UnknownValue
-				if c.gpuMemCount > 0 {
-					gpuMemTotal = c.gpuMemTotal / c.gpuMemCount
+				if count := len(c.gpuMemoryByPod); count > 0 {
+					gpuMemTotal = 0
+					for _, capacity := range c.gpuMemoryByPod {
+						gpuMemTotal += capacity.byTime[capacity.latest]
+					}
+					gpuMemTotal /= count
 				}
 				values := []int{c.memory, gpuMemTotal}
 				for _, value := range values {
@@ -268,7 +272,7 @@ func writeHpaAttrs(name string, cluster map[string]map[string]*hpa) {
 	}
 	for nsName, ns := range cluster {
 		for _, h := range ns {
-			if _, err = fmt.Fprintf(attributeWrite, "%s,%s,,,,", name, nsName); err != nil {
+			if _, err = fmt.Fprintf(attributeWrite, "%s,%s,,,", name, nsName); err != nil {
 				common.LogError(err, common.DefaultLogFormat, name, common.Hpa)
 				return
 			}
@@ -324,8 +328,6 @@ func (h *hpa) writeAttributes(attributeWrite *os.File, cluster, entityKind strin
 }
 
 var containerWorkloadWriters = common.NewWorkloadWriters()
-
-var written = make(map[string]map[*container]bool)
 
 var ownerLabelValues = []string{common.PodOwner, common.DeploymentOwner, common.JobOwner, common.NodeOwner,
 	common.ReplicaSetOwner, common.DaemonSetOwner, common.StatefulSetOwner,

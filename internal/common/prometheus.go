@@ -239,21 +239,15 @@ func promApi(cluster string) (v1.API, error) {
 
 // TimeRange allows you to define the start and end values of the range will pass to the Prometheus for the query
 func TimeRange() (promRange *v1.Range) {
-	return TimeRangeForInterval(0)
-}
-
-func TimeRangeForInterval(historyInterval time.Duration) (promRange *v1.Range) {
-	return TimeRangeForIntervals(historyInterval, 0, ApiQueryRange)
+	return TimeRangeForStep(0, ApiQueryRange)
 }
 
 func TimeRangeEndTimeOnly() (promRange *v1.Range) {
-	return TimeRangeForIntervals(0, 0, ApiQuery)
+	return TimeRangeForStep(0, ApiQuery)
 }
 
-func TimeRangeForIntervals(historyInterval, absoluteStep time.Duration, target PrometheusApiCall) (promRange *v1.Range) {
-	// for workload metrics the historyInterval will be set depending on how far back in history we are querying currently
-	// note it will be 0 for all queries that are not workload related.
-	end := CurrentTime.Add(-Interval * historyInterval)
+func TimeRangeForStep(absoluteStep time.Duration, target PrometheusApiCall) (promRange *v1.Range) {
+	end := CurrentTime
 	var start time.Time
 	var step time.Duration
 	switch target {

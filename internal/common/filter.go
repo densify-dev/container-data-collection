@@ -1,12 +1,15 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	cconf "github.com/densify-dev/container-config/config"
 	"github.com/prometheus/common/model"
 )
+
+var errNoData = errors.New("no data returned, model.Matrix is empty")
 
 type labelFilter struct {
 	labelNames string
@@ -266,7 +269,7 @@ func (qlf *queryLabelFilter) filterValue(cluster, query string, value model.Valu
 		e = fmt.Errorf("cannot filter model.Value of type %T by cluster", v)
 	}
 	if e == nil && mat.Len() == 0 {
-		e = fmt.Errorf("no data returned, model.Matrix is empty")
+		e = errNoData
 	}
 	// if passed original error, use it
 	if err != nil {
