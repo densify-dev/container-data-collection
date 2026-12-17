@@ -185,10 +185,11 @@ func (obj *k8sObject) isRunningRelevant() bool {
 type clusterOwnerships map[string]*ownership
 
 type hpaTargetMetric struct {
-	Name  string  `json:"name"`
-	Type  string  `json:"type"`
-	Value float64 `json:"value"`
-	ts    model.Time
+	Name      string  `json:"name"`
+	Type      string  `json:"type"`
+	Value     float64 `json:"value"`
+	container string
+	ts        model.Time
 }
 
 func (htm *hpaTargetMetric) String() (s string) {

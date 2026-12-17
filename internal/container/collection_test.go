@@ -154,6 +154,65 @@ func TestOrphanHpaAttributesHaveTargetsAndMatchTheHeader(t *testing.T) {
 	}
 }
 
+func TestHpaMergeKeepsContainerResourceTargetsSeparate(t *testing.T) {
+	isolateOwnerships(t)
+	const cluster, namespaceName, hpaName = "cluster", "app", "multi-container"
+	oldHpas := hpaMaps
+	hpaMaps = map[bool]hpaMap{
+		true: {}, false: {},
+	}
+	t.Cleanup(func() { hpaMaps = oldHpas })
+	target := func(container string, value model.SampleValue, ts model.Time) *model.SampleStream {
+		m := model.Metric{
+			common.Namespace: namespaceName, model.LabelName(hpath.getTypeLabelName()): hpaName,
+			model.LabelName(strKind): "Deployment", model.LabelName(strName): "web",
+			model.LabelName(metricNameLabel): "cpu", model.LabelName(metricTargetTypeLabel): "utilization",
+		}
+		if container != "" {
+			m[common.Container] = model.LabelValue(container)
+		}
+		return &model.SampleStream{
+			Metric: m,
+			Values: []model.SamplePair{{Timestamp: ts, Value: value}},
+		}
+	}
+	hpath.getHpa(cluster, model.Matrix{
+		target("main", 40, 2000),
+		target("sidecar", 90, 2000),
+		target("main", 40, 2000),
+		target("sidecar", 90, 2000),
+	})
+	h := hpaMaps[false][cluster][namespaceName][hpaName]
+	if h == nil || len(h.targetMetrics) != 2 {
+		t.Fatalf("expected 2 container target metrics, got %+v", h)
+	}
+	if got := h.targetMetrics[0].String() + hpaSeparator + h.targetMetrics[1].String(); got != "cpu|utilization|40.000###cpu|utilization|90.000" {
+		t.Fatalf("unexpected target metrics: %s", got)
+	}
+
+	// When Prometheus renames KSM's container label to exported_container, use it over the scrape target container.
+	const exportedHpaName = "exported-container"
+	exportedTarget := func(exportedContainer string, value model.SampleValue) *model.SampleStream {
+		return &model.SampleStream{
+			Metric: model.Metric{
+				common.Namespace: namespaceName, model.LabelName(hpath.getTypeLabelName()): exportedHpaName,
+				model.LabelName(strKind): "Deployment", model.LabelName(strName): "web",
+				model.LabelName(metricNameLabel): "cpu", model.LabelName(metricTargetTypeLabel): "utilization",
+				common.Container: "kube-state-metrics", model.LabelName(common.ExportedContainer): model.LabelValue(exportedContainer),
+			},
+			Values: []model.SamplePair{{Timestamp: 2000, Value: value}},
+		}
+	}
+	hpath.getHpa(cluster, model.Matrix{
+		exportedTarget("main", 40),
+		exportedTarget("sidecar", 90),
+	})
+	eh := hpaMaps[false][cluster][namespaceName][exportedHpaName]
+	if eh == nil || len(eh.targetMetrics) != 2 {
+		t.Fatalf("expected 2 exported_container target metrics, got %+v", eh)
+	}
+}
+
 func TestContainerPowerStateSeparatesPodIncarnationsByUid(t *testing.T) {
 	promtool, err := exec.LookPath("promtool")
 	if err != nil {

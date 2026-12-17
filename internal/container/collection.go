@@ -525,10 +525,10 @@ var (
 	hpaTargets     = []string{common.Deployment, common.StatefulSet, common.ReplicaSet, common.ReplicationController, common.Rollout, common.DeploymentConfig}
 )
 
-func newHpa(obj *k8sObject, name, metricName, metricTargetType string, metricTargetValue float64, ts model.Time) *hpa {
+func newHpa(obj *k8sObject, name, metricName, metricTargetType string, metricTargetValue float64, containerName string, ts model.Time) *hpa {
 	var targetMetrics []*hpaTargetMetric
 	if metricName != common.Empty || metricTargetType != common.Empty || metricTargetValue != common.UnknownValueFloat {
-		targetMetrics = []*hpaTargetMetric{{Name: metricName, Type: metricTargetType, Value: metricTargetValue, ts: ts}}
+		targetMetrics = []*hpaTargetMetric{{Name: metricName, Type: metricTargetType, Value: metricTargetValue, container: containerName, ts: ts}}
 	}
 	h := &hpa{
 		obj:               obj,
@@ -568,10 +568,10 @@ func (h *hpa) addHpa(cluster, nsName, hpaValue string) {
 	m[cluster][nsName][hpaValue] = h
 }
 
-func (h *hpa) merge(metricName, metricTargetType string, metricTargetValue float64, ts model.Time) {
+func (h *hpa) merge(metricName, metricTargetType string, metricTargetValue float64, containerName string, ts model.Time) {
 	var f bool
 	for _, tm := range h.targetMetrics {
-		if tm.Name == metricName && tm.Type == metricTargetType {
+		if tm.Name == metricName && tm.Type == metricTargetType && tm.container == containerName {
 			if ts > tm.ts {
 				tm.Value = metricTargetValue
 				tm.ts = ts
@@ -585,7 +585,7 @@ func (h *hpa) merge(metricName, metricTargetType string, metricTargetValue float
 			f = true
 		}
 	}
-	h.targetMetrics = append(h.targetMetrics, &hpaTargetMetric{Name: metricName, Type: metricTargetType, Value: metricTargetValue, ts: ts})
+	h.targetMetrics = append(h.targetMetrics, &hpaTargetMetric{Name: metricName, Type: metricTargetType, Value: metricTargetValue, container: containerName, ts: ts})
 	if !f {
 		names := []string{h.metricName, metricName}
 		h.metricName = common.Join(hpaSeparator, names...)
@@ -641,11 +641,15 @@ func (th *typeHolder) getHpa(cluster string, result model.Matrix) {
 		// some custom HPA metrics coming from keda or Dynatrace may have commas and/or double quotes
 		metricName := strings.ReplaceAll(strings.ReplaceAll(values[metricNameLabel], common.Comma, common.Underscore), common.DoubleQuote, common.Empty)
 		metricTargetType := strings.ReplaceAll(strings.ReplaceAll(values[metricTargetTypeLabel], common.Comma, common.Underscore), common.DoubleQuote, common.Empty)
+		containerName := common.GetValue(ss, common.ExportedContainer)
+		if containerName == common.Empty {
+			containerName = common.GetValue(ss, common.Container)
+		}
 		var h *hpa
 		if h, ok = findHpa(cluster, nsName, values[hpaLabel]); ok {
-			h.merge(metricName, metricTargetType, metricTargetValue, ts)
+			h.merge(metricName, metricTargetType, metricTargetValue, containerName, ts)
 		} else {
-			h = newHpa(obj, values[hpaLabel], metricName, metricTargetType, metricTargetValue, ts)
+			h = newHpa(obj, values[hpaLabel], metricName, metricTargetType, metricTargetValue, containerName, ts)
 			h.addHpa(cluster, nsName, values[hpaLabel])
 		}
 		h.addToLabelMap(ss)
@@ -667,14 +671,14 @@ func (th *typeHolder) getHpaMetricString(cluster string, result model.Matrix) {
 				for _, trg := range hpaTargets {
 					oid.kind = trg
 					if obj := ns.objects[oid.Key(nsName)]; obj != nil {
-						h = newHpa(obj, hpaValue, common.Empty, common.Empty, common.UnknownValueFloat, 0)
+						h = newHpa(obj, hpaValue, common.Empty, common.Empty, common.UnknownValueFloat, common.Empty, 0)
 						break
 					}
 				}
 			}
 			if h == nil {
 				// no luck finding target
-				h = newHpa(nil, hpaValue, common.Empty, common.Empty, common.UnknownValueFloat, 0)
+				h = newHpa(nil, hpaValue, common.Empty, common.Empty, common.UnknownValueFloat, common.Empty, 0)
 			}
 			h.addHpa(cluster, nsName, hpaValue)
 		}
