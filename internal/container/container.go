@@ -478,7 +478,13 @@ func getOwnerQuery(metricName string, owned bool) (query string) {
 }
 
 func initContainersQuery(extraLabels ...string) string {
-	return fmt.Sprintf(`max(kube_pod_init_container_info{%s="%s"}) by (%s, %s, %s, %s)`, restartPolicyLabel, always, common.Container, common.Pod, common.Namespace, common.JoinComma(extraLabels...))
+	labels := append([]string{common.Container, common.Pod, common.Namespace}, extraLabels...)
+	return fmt.Sprintf(`max(kube_pod_init_container_info{%s="%s"}) by (%s)`, restartPolicyLabel, always, common.JoinComma(labels...))
+}
+
+func restartsWorkloadBaseQuery(sampleRate uint64, terminatedFilter string) string {
+	return fmt.Sprintf(`max((round(increase(kube_pod_container_status_restarts_total{}[%dm]),1))%s) by (pod,namespace,container) or (max((round(increase(kube_pod_init_container_status_restarts_total{}[%dm]),1))) by (pod,namespace,container) and (%s == 1))`,
+		sampleRate, terminatedFilter, sampleRate, initContainersQuery())
 }
 
 var range5Min *v1.Range
@@ -851,8 +857,7 @@ func Metrics() {
 	wq.hasSuffix = false
 	wq.aggregators = map[string]string{common.Sum: common.Empty}
 	wq.aggregatorNames = map[string]string{common.Sum: common.Max}
-	wq.baseQuery = fmt.Sprintf(`max((round(increase(kube_pod_container_status_restarts_total{}[%dm]),1))%s) by (instance,pod,namespace,container) or (max((round(increase(kube_pod_init_container_status_restarts_total{}[%dm]),1))) by (instance,pod,namespace,container) and (%s == 1))`,
-		common.Params.Collection.SampleRate, fstsq, common.Params.Collection.SampleRate, initContainersQuery(common.Instance))
+	wq.baseQuery = restartsWorkloadBaseQuery(common.Params.Collection.SampleRate, fstsq)
 	getWorkload(wq)
 
 	spmxr := &hpaWorkloadQuery{

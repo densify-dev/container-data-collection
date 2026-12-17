@@ -786,6 +786,10 @@ func (th *typeHolder) containerFields(cluster string, fields []string) (cf []str
 	return
 }
 
+func workloadQueryString(aggregator, baseQuery, aggSuffix, groupClause string) string {
+	return fmt.Sprintf("%s((%s%s)%s", aggregator, baseQuery, aggSuffix, groupClause)
+}
+
 func getWorkload(wq *workloadQuery) {
 	for aggregator, aggSuffix := range wq.aggregators {
 		var agg string
@@ -795,7 +799,7 @@ func getWorkload(wq *workloadQuery) {
 		wmh := newAggregatorWorkloadMetricHolder(agg, wq.aggregatorAsSuffix, wq.hasSuffix, wq.metricName)
 		queries := make(map[string]*common.QueryProcessor, len(wq.groupClauses))
 		for groupClause, qpb := range wq.groupClauses {
-			query := fmt.Sprintf("%s(%s%s%s", aggregator, wq.baseQuery, aggSuffix, groupClause)
+			query := workloadQueryString(aggregator, wq.baseQuery, aggSuffix, groupClause)
 			queries[query] = qpb.getQueryProcessor()
 		}
 		wmh.GetWorkloadQueryVariants(1, queries, common.ContainerEntityKind)

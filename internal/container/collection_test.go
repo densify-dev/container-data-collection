@@ -328,3 +328,91 @@ func TestGpuMemoryCapacityDoesNotSumSequentialAllocations(t *testing.T) {
 		t.Fatalf("Kubex concurrent capacity = %+v, want 122880", cap)
 	}
 }
+
+func TestRestartsWorkloadAggregatesOwnedPodsAndDeduplicatesKsm(t *testing.T) {
+	promtool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is required for PromQL evaluation")
+	}
+	stsq := containerPowerStateQuery(5)
+	fstsq := fmt.Sprintf(" unless on (namespace,pod,container) (%s == 0)", stsq)
+	baseQuery := restartsWorkloadBaseQuery(5, fstsq)
+
+	ownedClauses := make(map[string]*queryProcessorBuilder)
+	buildGroupClause(ownedClauses, true, directlyOwnedGroupClause, true)
+	var ownedClause string
+	for c := range ownedClauses {
+		ownedClause = c
+	}
+	unownedClauses := make(map[string]*queryProcessorBuilder)
+	buildGroupClause(unownedClauses, false, unownedGroupClause, true)
+	var unownedClause string
+	for c := range unownedClauses {
+		unownedClause = c
+	}
+
+	ownedQuery := workloadQueryString(common.Sum, baseQuery, common.Empty, ownedClause)
+	unownedQuery := workloadQueryString(common.Sum, baseQuery, common.Empty, unownedClause)
+
+	fixture := fmt.Sprintf(`
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_owner{namespace="ns",pod="ds-a",owner_kind="DaemonSet",owner_name="agent",instance="ksm-1"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_owner{namespace="ns",pod="ds-a",owner_kind="DaemonSet",owner_name="agent",instance="ksm-2"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_owner{namespace="ns",pod="ds-b",owner_kind="DaemonSet",owner_name="agent",instance="ksm-1"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_owner{namespace="ns",pod="ds-b",owner_kind="DaemonSet",owner_name="agent",instance="ksm-2"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_owner{namespace="ns",pod="solo",owner_kind="<none>",owner_name="<none>",instance="ksm-1"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_owner{namespace="ns",pod="solo",owner_kind="<none>",owner_name="<none>",instance="ksm-2"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_info{namespace="ns",pod="ds-a",uid="u1",container="app",instance="ksm-1"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_info{namespace="ns",pod="ds-b",uid="u2",container="app",instance="ksm-1"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_info{namespace="ns",pod="solo",uid="u3",container="app",instance="ksm-1"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_init_container_info{namespace="ns",pod="ds-a",uid="u1",container="sidecar",restart_policy="Always",instance="ksm-1"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_init_container_info{namespace="ns",pod="ds-a",uid="u1",container="sidecar",restart_policy="Always",instance="ksm-2"}'
+        values: '1 1 1 1 1 1'
+      - series: 'kube_pod_container_status_restarts_total{namespace="ns",pod="ds-a",container="app",instance="ksm-1"}'
+        values: '0 0 1 1 1 1'
+      - series: 'kube_pod_container_status_restarts_total{namespace="ns",pod="ds-a",container="app",instance="ksm-2"}'
+        values: '0 0 1 1 1 1'
+      - series: 'kube_pod_container_status_restarts_total{namespace="ns",pod="ds-b",container="app",instance="ksm-1"}'
+        values: '0 0 2 2 2 2'
+      - series: 'kube_pod_container_status_restarts_total{namespace="ns",pod="ds-b",container="app",instance="ksm-2"}'
+        values: '0 0 2 2 2 2'
+      - series: 'kube_pod_init_container_status_restarts_total{namespace="ns",pod="ds-a",container="sidecar",instance="ksm-1"}'
+        values: '0 0 0 1 1 1'
+      - series: 'kube_pod_init_container_status_restarts_total{namespace="ns",pod="ds-a",container="sidecar",instance="ksm-2"}'
+        values: '0 0 0 1 1 1'
+      - series: 'kube_pod_container_status_restarts_total{namespace="ns",pod="solo",container="app",instance="ksm-1"}'
+        values: '0 0 2 2 2 2'
+      - series: 'kube_pod_container_status_restarts_total{namespace="ns",pod="solo",container="app",instance="ksm-2"}'
+        values: '0 0 2 2 2 2'
+    promql_expr_test:
+      - expr: %s
+        eval_time: 5m
+        exp_samples:
+          - {labels: '{namespace="ns",owner_kind="DaemonSet",owner_name="agent",container="app"}', value: 3}
+          - {labels: '{namespace="ns",owner_kind="DaemonSet",owner_name="agent",container="sidecar"}', value: 1}
+          - {labels: '{namespace="ns",owner_kind="<none>",owner_name="<none>",container="app"}', value: 2}
+      - expr: %s
+        eval_time: 5m
+        exp_samples:
+          - {labels: '{namespace="ns",pod="solo",container="app"}', value: 2}
+`, ownedQuery, unownedQuery)
+	path := filepath.Join(t.TempDir(), "restarts.yaml")
+	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(promtool, "test", "rules", path).CombinedOutput(); err != nil {
+		t.Fatalf("promtool: %v\n%s", err, output)
+	}
+}
