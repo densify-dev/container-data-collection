@@ -66,11 +66,25 @@ const (
 var (
 	platformQueryAdjusters = map[ObservabilityPlatform]QueryAdjuster{GoogleManagedPrometheus: gmpQueryAdjuster}
 	metricPrefixes         = []string{exporters[ksm].getPrefix()}
+	gmpMetricRe            = buildGmpMetricRegex()
 	gmpRe                  = buildGmpRegex()
 )
 
 func nonCapturingGroup(s string) string {
 	return fmt.Sprintf(`(?:%s)`, s)
+}
+
+func gmpMetricPatterns() []string {
+	var patterns = make([]string, 0, len(metricPrefixes))
+	for _, prefix := range metricPrefixes {
+		metricPattern := fmt.Sprintf(`%s[a-zA-Z0-9_:]*\{[^}]*\}(\[[^\]]+\])?`, prefix)
+		patterns = append(patterns, nonCapturingGroup(metricPattern))
+	}
+	return patterns
+}
+
+func buildGmpMetricRegex() *regexp.Regexp {
+	return regexp.MustCompile(strings.Join(gmpMetricPatterns(), "|"))
 }
 
 func buildGmpRegex() *regexp.Regexp {
@@ -79,12 +93,23 @@ func buildGmpRegex() *regexp.Regexp {
 	overTimePattern := fmt.Sprintf(`[a-zA-Z0-9_]+%s\s*%s`, OverTimeSuffix, balancedParens)
 	var patterns = make([]string, 0, len(metricPrefixes)+1)
 	patterns = append(patterns, nonCapturingGroup(overTimePattern))
-	for _, prefix := range metricPrefixes {
-		metricPattern := fmt.Sprintf(`%s.+?\{[^}]*\}(\[.+?\])?`, prefix)
-		patterns = append(patterns, nonCapturingGroup(metricPattern))
-	}
+	patterns = append(patterns, gmpMetricPatterns()...)
 	combinedPattern := strings.Join(patterns, "|")
 	return regexp.MustCompile(combinedPattern)
+}
+
+func wrapGmpExportedLabels(expr string) string {
+	return LabelReplace(LabelReplace(expr, Namespace, ExportedNamespace, HasValue), Pod, ExportedPod, HasValue)
+}
+
+func isSubqueryOverTime(match string) bool {
+	open := strings.Index(match, leftBracket)
+	if open == -1 || !strings.HasSuffix(match, RightBracket) {
+		return false
+	}
+	body := match[open+1 : len(match)-1]
+	j, k := intervalInFunctionBody(body)
+	return j > -1 && strings.Contains(body[j+1:k], colon)
 }
 
 // gmpQueryAdjuster finds all matches of the regex gmpKsmRe in the query,
@@ -107,9 +132,14 @@ func gmpQueryAdjuster(query string) string {
 				// Return it unchanged.
 				return match
 			}
+			// For `_over_time` over a `[range:step]` subquery, inner selectors are instant vectors
+			// (often aggregated with `max by (...)` which drops `exported_*`), so wrap inner selectors directly.
+			if isSubqueryOverTime(match) {
+				return gmpMetricRe.ReplaceAllStringFunc(match, wrapGmpExportedLabels)
+			}
 		}
 		// For all valid matches (either the `_over_time` with a kube-state-metrics or DCGM metric,
 		// or a raw kube-state-metrics or DCGM metric), apply the wrapper.
-		return LabelReplace(LabelReplace(match, Namespace, ExportedNamespace, HasValue), Pod, ExportedPod, HasValue)
+		return wrapGmpExportedLabels(match)
 	})
 }

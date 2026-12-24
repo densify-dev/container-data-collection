@@ -8,6 +8,20 @@ Version 4 introduced significant updates, moving from the [versions 1-3 reposito
 
 Before tagging an official release, add its version, date and changes as the first `##` section (for example, `## 4.10.0 — 2026-12-17`). The workflow copies that section into the GitHub release and Helm chart changelog.
 
+## 4.11.0 — 2026-12-24
+
+### [GitHub release notes](https://github.com/densify-dev/container-data-collection/releases/tag/v4.11.0)
+
+### Added
+* **Non-restarting & `singleProcessOOMKill` container exit events:** Expanded container exit collection (`events.csv`) to a 3-pass pipeline covering restarting containers (`LastTerminationState`), non-restarting and final terminations (`State.Terminated`, including unowned `Job`s with `restartPolicy: Never` and final `OnFailure` completions), and Kubernetes ≥ 1.32 `singleProcessOOMKill: true` child-process OOM kills (`IsPid1=false`) via cAdvisor `container_oom_events_total` (automatically excluded on clusters known to be below Kubernetes `1.32`).
+
+### Changed
+* **Chronological event ordering:** `container/events.csv` rows are now sorted chronologically per `(ClusterName, Namespace, EntityName, EntityType, ContainerName)` (ordering non-PID-1 child OOM kills before PID 1 exits on timestamp ties).
+* **Subquery interval & GMP support:** Extended PromQL scrape-interval multiplier expansion (`[*2:*1]`) to both range and step in `[range:step]` subqueries, and updated Google Managed Prometheus (`gmpQueryAdjuster`) to wrap inner `kube_*` instant selectors inside subquery `*_over_time` expressions before `max by` drops `exported_*` labels.
+
+### Fixed
+* **Container exit edge cases & deduplication:** Fixed `restartPolicy: OnFailure` scrape-miss and CrashLoopBackOff timing gaps, aligned Pass 1 and Pass 3 subquery reads via `last_over_time` to prevent duplicate events on unaligned range steps, handled worker-node clock skew in timestamp/count decoding, avoided OpenShift-absent metrics (`kube_pod_completion_time`, `kube_pod_created`-only, `kube_pod_container_status_terminated`-only), fixed singular OpenShift `job="apiserver"` Kubernetes version detection, and ensured a child OOM kill followed by a PID 1 exit (`0` or non-`137`) emits two separate events (`137,false` and `<exitCode>,true`) while still suppressing group/PID-1 OOM duplicates.
+
 ## 4.10.0 — 2026-12-17
 
 ### [GitHub release notes](https://github.com/densify-dev/container-data-collection/releases/tag/v4.10.0)

@@ -577,14 +577,24 @@ func intervalInFunctionBody(body string) (start, end int) {
 }
 
 func adjustedInterval(ifn intervalFunction, scrapeInterval time.Duration, interval string) (string, bool) {
+	if parts := strings.SplitN(interval, colon, 2); len(parts) == 2 {
+		left, right := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		var changed bool
+		if d, err := scrapeIntervalMultiplication(scrapeInterval, left); err == nil {
+			left = d.String()
+			changed = true
+		}
+		if d, err := scrapeIntervalMultiplication(scrapeInterval, right); err == nil {
+			right = d.String()
+			changed = true
+		}
+		if changed {
+			return left + colon + right, true
+		}
+		return interval, false
+	}
 	switch ifn {
 	case intervalFunction(OverTimeSuffix):
-		parts := strings.SplitN(interval, ":", 2)
-		if len(parts) == 2 {
-			if d, err := scrapeIntervalMultiplication(scrapeInterval, strings.TrimSpace(parts[1])); err == nil {
-				return parts[0] + ":" + d.String(), true
-			}
-		}
 	case irate, idelta:
 		if d, err := scrapeIntervalMultiplication(scrapeInterval, interval); err == nil {
 			return d.String(), true
@@ -681,6 +691,10 @@ func metricNameFromExpression(expr string) string {
 
 func isPromFunctionNameChar(c byte) bool {
 	return c == '_' || c == ':' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+func GetScrapeInterval(cluster string, metricName string) time.Duration {
+	return getScrapeInterval(cluster, metricName)
 }
 
 func getScrapeInterval(cluster string, metricName string) (si time.Duration) {
