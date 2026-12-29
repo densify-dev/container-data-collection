@@ -112,6 +112,11 @@ func isSubqueryOverTime(match string) bool {
 	return j > -1 && strings.Contains(body[j+1:k], colon)
 }
 
+// GmpQueryAdjuster rewrites kube-state-metrics selectors in query to map GMP exported_namespace and exported_pod labels.
+func GmpQueryAdjuster(query string) string {
+	return gmpQueryAdjuster(query)
+}
+
 // gmpQueryAdjuster finds all matches of the regex gmpKsmRe in the query,
 // and applies double label replace prepends to each match, unless it's an over-time match
 // with no kube-state-metrics metric

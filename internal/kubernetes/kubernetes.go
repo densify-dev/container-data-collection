@@ -152,17 +152,6 @@ func GetNodeVersion(cluster, node string) (s string) {
 	return
 }
 
-func HasMinimumVersion(cluster string, major, minor uint64) bool {
-	if ckv, f := clusterKubernetesVersions[cluster]; f {
-		return hasMinimum(&BuildInfo{Major: major, Minor: minor}, ckv.Nodes)
-	}
-	return false
-}
-
-func hasMinimum(bi *BuildInfo, tvs *TypedVersions) bool {
-	return Compare(bi, tvs.GetMinimum()) <= 0
-}
-
 // IsKnownBelowVersion reports whether the cluster's maximum detected node (or API server fallback)
 // Kubernetes version is strictly below major.minor. Returns false when no version was detected.
 func IsKnownBelowVersion(cluster string, major, minor uint64) bool {

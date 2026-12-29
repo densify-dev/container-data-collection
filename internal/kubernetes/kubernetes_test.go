@@ -50,6 +50,16 @@ func TestIsKnownBelowVersion(t *testing.T) {
 		t.Fatal("mixed 1.31/1.32 cluster should not be excluded")
 	}
 
+	// OpenShift singular job="apiserver" populates ApiServers so GetClusterVersion prefers min API server version.
+	getVersion("ocp-upgrade", model.Matrix{
+		sample("apiserver", "api-1", "v1.33.5", "1", "33"),
+		sample("apiserver", "api-2", "v1.34.1", "1", "34"),
+		sample("kubelet", "n1", "v1.34.1", "1", "34"),
+	})
+	if got := GetClusterVersion("ocp-upgrade"); got != "v1.33.5" {
+		t.Fatalf("GetClusterVersion(ocp-upgrade) = %q, want v1.33.5", got)
+	}
+
 	// API server fallback when node build_info is absent.
 	getVersion("apiserver-131", model.Matrix{sample("apiserver", "api-1", "v1.31.1", "1", "31")})
 	if !IsKnownBelowVersion("apiserver-131", 1, 32) {
