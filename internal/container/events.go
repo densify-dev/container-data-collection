@@ -186,10 +186,11 @@ func makeRestartEventQuery(intervalSeconds int64) string {
 	// updates immediately on crash; across long scrape intervals (e.g. 120s), idelta(restarts_total)
 	// can skew by +-1 if one scrape lands during backoff and the next lands after multiple attempts.
 	restartsDelta := fmt.Sprintf("clamp_min(round(idelta(%s)), 1)", restartsGapSubq)
-	countExpr := fmt.Sprintf("((%s and %s) or (%s * 0 + 1) or (clamp_min(%s, 1) and %s and on (%s) ((time() - %s) < %d)) or (%s and ((time() - %s) <= %d)))",
+	countExpr := fmt.Sprintf("((%s and %s) or (%s * 0 + 1) or (clamp_min(%s, 1) and %s and on (%s) ((time() - %s) < %d)) or (%s and %s and ((time() - %s) <= %d)) or (%s and ((time() - %s) <= %d)))",
 		restartsDelta, tsDeltaPos,
 		tsDeltaPos,
 		restartsAligned, tsFirst, byPod, podStart, newPodMaxAgeSeconds,
+		restartsDelta, tsFirst, lastTermTsAligned, intervalSeconds,
 		tsFirst, lastTermTsAligned, intervalSeconds)
 	return fmt.Sprintf("((%s * %s) + ((%s / %d) + %s + %.1f))", countExpr, lastTermTsAligned, lastTermCodeAligned, exitCodeFactor, lastTermReasonFlag, fractionOffset)
 }
@@ -200,23 +201,27 @@ func makeTerminatedEventQuery() string {
 		byCtrReason = "namespace,pod,uid,container,reason"
 		byPod       = "namespace,pod,uid"
 	)
-	// Group trigger detection by reason and require first appearance within *15 scrapes while currently
-	// active (KSM emits terminated_reason==1 only while terminated and omits 0 series). This prevents
-	// false replays of retained finished pods after failed KSM scrapes while preserving Error->Completed.
 	termByReason := fmt.Sprintf("max by (%s) ((%s{} == 1) or (%s{} == 1))", byCtrReason, ksmTerminatedReason, ksmTerminated)
-	trig := fmt.Sprintf("max by (%s) ((count_over_time((%s)[*%d:*1]) == 1) and %s)",
-		byCtr, termByReason, gapLookbackMultiplier, termByReason)
 	term := fmt.Sprintf("max by (%s) ((%s{} == 1) or (%s{} == 1))", byCtr, ksmTerminatedReason, ksmTerminated)
 	oomReason := fmt.Sprintf(`max by (%s) (%s{reason="OOMKilled"} == 1)`, byCtr, ksmTerminatedReason)
+	completedReason := fmt.Sprintf(`max by (%s) (%s{reason="Completed"} == 1)`, byCtr, ksmTerminatedReason)
 	podSucceeded := fmt.Sprintf(`max by (%s) (%s{phase="Succeeded"} == 1)`, byPod, ksmPodStatusPhase)
 	podFailed := fmt.Sprintf(`max by (%s) (%s{phase="Failed"} == 1)`, byPod, ksmPodStatusPhase)
+	// Trigger on first appearance per termination reason within *15 scrapes while currently active
+	// (preventing false replays after failed KSM scrapes while preserving Error->Completed), OR on
+	// first appearance of a non-Completed container termination in a terminal Failed pod within *15
+	// scrapes (catching same-reason restarts ending in terminal failure, e.g., Error->Running->Error
+	// with phase="Failed", while preserving scrape-gap deduplication and skipping Completed siblings).
+	termFailed := fmt.Sprintf("((%s unless %s) and on (%s) %s)", term, completedReason, byPod, podFailed)
+	trig := fmt.Sprintf("(max by (%s) ((count_over_time((%s)[*%d:*1]) == 1) and %s) or ((count_over_time((%s)[*%d:*1]) == 1) and %s))",
+		byCtr, termByReason, gapLookbackMultiplier, termByReason, termFailed, gapLookbackMultiplier, termFailed)
 	// KSM exposes no numeric exit code for State.Terminated. When a child process is OOM-killed under
 	// singleProcessOOMKill and PID 1 exits 0, pod phase="Succeeded" distinguishes it from a PID 1 OOM kill;
 	// if PID 1 instead exits non-zero on a non-restarting pod, KSM reports reason="OOMKilled" with
 	// phase="Failed", which is indistinguishable from a PID 1 137 OOM kill.
 	oomSucceeded := fmt.Sprintf("((%s and on (%s) %s) * 0 + %.4f)", oomReason, byPod, podSucceeded, auxiliaryFlagFraction)
 	oomCode := fmt.Sprintf("((%s * %d) / %d)", oomReason, oomKillExitCode, exitCodeFactor)
-	completedCode := fmt.Sprintf(`((max by (%s) (%s{reason="Completed"} == 1) * 0) / %d)`, byCtr, ksmTerminatedReason, exitCodeFactor)
+	completedCode := fmt.Sprintf("((%s * 0) / %d)", completedReason, exitCodeFactor)
 	fallbackCode := fmt.Sprintf("(%s / %d)", term, exitCodeFactor)
 	mappedExitCode := fmt.Sprintf("(%s or %s or %s or %s)", oomSucceeded, oomCode, completedCode, fallbackCode)
 	// For non-zero exits (>= 0.001), set 0.0001 when pod phase="Failed" so terminal pod failures
@@ -297,6 +302,12 @@ type pass1ExitRecord struct {
 	childOomHint bool
 }
 
+type pass2ExitRecord struct {
+	ts       model.Time
+	exitCode int
+	terminal bool
+}
+
 type containerExitRecord struct {
 	ev     decodedExitEvent
 	pass   eventPassKind
@@ -312,6 +323,7 @@ type childOomHintRecord struct {
 type clusterEventAccumulator struct {
 	ksmSi, cadvisorSi time.Duration
 	pass1ByInc        map[containerIncarnationKey][]pass1ExitRecord
+	pass2ByInc        map[containerIncarnationKey]pass2ExitRecord
 	exitsByPodCtr     map[podContainerKey][]containerExitRecord
 	pass3ByPodCtr     map[podContainerKey][]decodedExitEvent
 	childOomHints     []childOomHintRecord
@@ -324,6 +336,7 @@ func newClusterEventAccumulator(ksmSi, cadvisorSi time.Duration) *clusterEventAc
 		ksmSi:         ksmSi,
 		cadvisorSi:    cadvisorSi,
 		pass1ByInc:    make(map[containerIncarnationKey][]pass1ExitRecord),
+		pass2ByInc:    make(map[containerIncarnationKey]pass2ExitRecord),
 		exitsByPodCtr: make(map[podContainerKey][]containerExitRecord),
 		pass3ByPodCtr: make(map[podContainerKey][]decodedExitEvent),
 	}
@@ -388,7 +401,15 @@ func (acc *clusterEventAccumulator) addMatrix(cluster string, pass eventPassKind
 				if !terminalFailure && acc.isTransientPreRestartDuplicate(incKey, ev) {
 					continue
 				}
+				if acc.isDuplicatePass2Termination(incKey, ev) {
+					continue
+				}
 				acc.seenInPass[pass][stepKey] = true
+				acc.pass2ByInc[incKey] = pass2ExitRecord{
+					ts:       ev.time,
+					exitCode: ev.exitCode,
+					terminal: childOomHint || terminalFailure,
+				}
 				acc.exitsByPodCtr[pcKey] = append(acc.exitsByPodCtr[pcKey], containerExitRecord{ev: ev, pass: pass})
 				acc.events = append(acc.events, recordedEvent{fields: fields, ev: ev})
 				if childOomHint {
@@ -417,6 +438,29 @@ func (acc *clusterEventAccumulator) isTransientPreRestartDuplicate(incKey contai
 	return false
 }
 
+func (acc *clusterEventAccumulator) isDuplicatePass2Termination(incKey containerIncarnationKey, ev decodedExitEvent) bool {
+	prev, ok := acc.pass2ByInc[incKey]
+	if !ok {
+		return false
+	}
+	if prev.terminal {
+		return true
+	}
+	// If this container incarnation already emitted a Pass 2 termination with the same exit code
+	// (e.g., a Completed Job reappearing after a >15-scrape KSM outage, or a finished container in a
+	// multi-container pod whose phase later flips Running -> Failed) and no Pass 1 restart occurred
+	// after prev.ts, suppress the replay.
+	if ev.exitCode != prev.exitCode {
+		return false
+	}
+	for _, p1 := range acc.pass1ByInc[incKey] {
+		if p1.ev.time.Time().After(prev.ts.Time().Add(exactExitClockSkew)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (acc *clusterEventAccumulator) isContainerExitOomDuplicate(pcKey podContainerKey, ev decodedExitEvent) bool {
 	maxSi := max(acc.ksmSi, acc.cadvisorSi)
 	for _, exitRec := range acc.exitsByPodCtr[pcKey] {
@@ -424,11 +468,13 @@ func (acc *clusterEventAccumulator) isContainerExitOomDuplicate(pcKey podContain
 			continue
 		}
 		lowerBound := -2 * acc.ksmSi
+		upperBound := 2 * maxSi
 		if exitRec.pass == passLastTerminated {
 			lowerBound = -exactExitClockSkew
+			upperBound = 2 * acc.cadvisorSi
 		}
 		dt := ev.time.Time().Sub(exitRec.ev.time.Time())
-		if dt >= lowerBound && dt <= 2*maxSi {
+		if dt >= lowerBound && dt <= upperBound {
 			return true
 		}
 	}

@@ -159,6 +159,7 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 		ownershipSample(ns, "pod", "job-never-pod-2", "Job", "unowned-job"),
 		ownershipSample(ns, "pod", "job-onfail-pod", "Job", "onfail-job"),
 		ownershipSample(ns, "pod", "job-deadline-pod", "Job", "deadline-job"),
+		ownershipSample(ns, "pod", "multi-ctr-pod", "Job", "multi-ctr-job"),
 		ownershipSample(ns, "pod", "oom-group-pod", "Job", "oom-group-job"),
 		ownershipSample(ns, "pod", "early-child-oom-pod", "Job", "early-child-oom-job"),
 		ownershipSample(ns, "pod", "sigkill-137-pod", "Job", "sigkill-137-job"),
@@ -177,6 +178,7 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 		containerSample(ns, "job-never-pod-2"),
 		containerSample(ns, "job-onfail-pod"),
 		containerSample(ns, "job-deadline-pod"),
+		containerSample(ns, "multi-ctr-pod"),
 		containerSample(ns, "oom-group-pod"),
 		containerSample(ns, "early-child-oom-pod"),
 		containerSample(ns, "sigkill-137-pod"),
@@ -264,12 +266,16 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 
 	// Pass 2 (State.Terminated):
 	// 1) vpa-pod transient pre-restart State.Terminated (phase=Running -> 1.501) at T_step=1797968280 (+21s) -> MUST BE SUPPRESSED!
-	// 2) job-onfail-pod rapid retry succeeds (Completed -> mappedCode=0) at T_step=1797968360 (+60s) -> MUST BE KEPT!
+	// 2) job-onfail-pod rapid retry succeeds (Completed -> mappedCode=0) at T_step=1797968360 (+60s) -> MUST BE KEPT;
+	//    post-outage replay at T_step=1797969500 (>15 scrapes later) -> MUST BE SUPPRESSED!
 	// 3) job-deadline-pod distinct final failure (phase=Failed -> 1.5011) at T_step=1797968630 (+30s) -> MUST BE KEPT!
-	// 4) job-never-pod & job-never-pod-2 unowned Job fail out of chronological order -> MUST BE SORTED CHRONOLOGICALLY!
-	// 5) oom-group-pod unowned Job OOMKilled (phase=Failed -> 1.6371) at T_step=1797969600 -> MUST BE KEPT as 137,true!
-	// 6) child-oom-ok-pod terminated with reason="OOMKilled" + phase="Succeeded" (1.5001 -> 0,true + childOomHint) 10s after Pass 3 OOM -> BOTH kept!
-	// 7) child-oom-fast-pod terminated with reason="OOMKilled" + phase="Succeeded" (1.5001 -> 0,true + childOomHint), cAdvisor missed it -> synthesizes 137,false + 0,true!
+	// 4) multi-ctr-pod container finishes with Error while sibling still runs (phase=Running -> 1.501) at T_step=1797969200,
+	//    then pod flips to Failed at T_step=1797969300 (1.5011) with no Pass 1 restart -> MUST EMIT ONLY ONCE!
+	// 5) job-never-pod & job-never-pod-2 unowned Job fail out of chronological order -> MUST BE SORTED CHRONOLOGICALLY!
+	// 6) oom-group-pod unowned Job OOMKilled (phase=Failed -> 1.6371) at T_step=1797969600 -> MUST BE KEPT as 137,true;
+	//    post-outage replay at T_step=1797970600 -> MUST BE SUPPRESSED!
+	// 7) child-oom-ok-pod terminated with reason="OOMKilled" + phase="Succeeded" (1.5001 -> 0,true + childOomHint) 10s after Pass 3 OOM -> BOTH kept!
+	// 8) child-oom-fast-pod terminated with reason="OOMKilled" + phase="Succeeded" (1.5001 -> 0,true + childOomHint), cAdvisor missed it -> synthesizes 137,false + 0,true!
 	acc.addMatrix(cluster, passStateTerminated, model.Matrix{
 		{
 			Metric: model.Metric{"namespace": ns, "pod": "vpa-pod", "uid": "u-vpa", "container": "main", "owner_kind": "Deployment", "owner_name": "vpa"},
@@ -279,11 +285,21 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 	acc.addMatrix(cluster, passStateTerminated, model.Matrix{
 		{
 			Metric: model.Metric{"namespace": ns, "pod": "job-onfail-pod", "uid": "u-of", "container": "main", "owner_kind": "Job", "owner_name": "onfail-job"},
-			Values: []model.SamplePair{{Timestamp: model.TimeFromUnix(1797968360), Value: 1.5}},
+			Values: []model.SamplePair{
+				{Timestamp: model.TimeFromUnix(1797968360), Value: 1.5},
+				{Timestamp: model.TimeFromUnix(1797969500), Value: 1.5},
+			},
 		},
 		{
 			Metric: model.Metric{"namespace": ns, "pod": "job-deadline-pod", "uid": "u-dl", "container": "main", "owner_kind": "Job", "owner_name": "deadline-job"},
 			Values: []model.SamplePair{{Timestamp: model.TimeFromUnix(1797968630), Value: 1.5011}},
+		},
+		{
+			Metric: model.Metric{"namespace": ns, "pod": "multi-ctr-pod", "uid": "u-mc", "container": "main", "owner_kind": "Job", "owner_name": "multi-ctr-job"},
+			Values: []model.SamplePair{
+				{Timestamp: model.TimeFromUnix(1797969200), Value: 1.501},
+				{Timestamp: model.TimeFromUnix(1797969300), Value: 1.5011},
+			},
 		},
 		{
 			Metric: model.Metric{"namespace": ns, "pod": "job-never-pod-2", "uid": "u-nev-2", "container": "main", "owner_kind": "Job", "owner_name": "unowned-job"},
@@ -295,7 +311,10 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 		},
 		{
 			Metric: model.Metric{"namespace": ns, "pod": "oom-group-pod", "uid": "u-og", "container": "main", "owner_kind": "Job", "owner_name": "oom-group-job"},
-			Values: []model.SamplePair{{Timestamp: model.TimeFromUnix(1797969600), Value: 1.6371}},
+			Values: []model.SamplePair{
+				{Timestamp: model.TimeFromUnix(1797969600), Value: 1.6371},
+				{Timestamp: model.TimeFromUnix(1797970600), Value: 1.6371},
+			},
 		},
 		{
 			Metric: model.Metric{"namespace": ns, "pod": "child-oom-ok-pod", "uid": "u-cok", "container": "main", "owner_kind": "Job", "owner_name": "child-oom-ok-job"},
@@ -309,7 +328,9 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 
 	// Pass 3 (cAdvisor container_oom_events_total):
 	// 1) oom-group-pod group sweep (count=5) observed by 60s cAdvisor at 1797969540 (-60s before 120s KSM Pass 2 step) -> MUST BE SUPPRESSED!
-	// 2) early-child-oom-pod: 3 child OOM kills at 1797969770 (-230s before Pass 1 137 exit) KEPT; group OOM scrape at 1797970040 (+40s) SUPPRESSED!
+	// 2) early-child-oom-pod: 3 child OOM kills at 1797969770 (-230s before Pass 1 137 exit) KEPT;
+	//    group OOM scrape at 1797970040 (+40s <= 2*cadvisorSi=120s) SUPPRESSED;
+	//    replacement attempt child OOM at 1797970150 (+150s > 2*cadvisorSi=120s, < 2*ksmSi=240s) KEPT!
 	// 3) sigkill-137-pod: child OOM kill at 1797970110 (+10s around non-OOM SIGKILL 137) -> MUST BE KEPT!
 	// 4) sup-pod true singleProcessOOMKill child kill (count=1) at 1797970200 (no container exit) -> MUST BE KEPT as 137,false!
 	// 5) child-oom-ok-pod child kill at 1797970200 (-10s before PID 1 exited 0) -> MUST BE KEPT and covers childOomHint!
@@ -324,6 +345,7 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 			Values: []model.SamplePair{
 				{Timestamp: model.TimeFromUnix(1797969770), Value: 3.6371},
 				{Timestamp: model.TimeFromUnix(1797970040), Value: 1.6371},
+				{Timestamp: model.TimeFromUnix(1797970150), Value: 1.6371},
 			},
 		},
 		{
@@ -367,6 +389,8 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 		{cluster, ns, "early-child-oom-job", "Job", "main", common.FormatTimeInSec(1797969770), "137", "false"},
 		{cluster, ns, "early-child-oom-job", "Job", "main", common.FormatTimeInSec(1797969770), "137", "false"},
 		{cluster, ns, "early-child-oom-job", "Job", "main", common.FormatTimeInSec(1797970000), "137", "true"},
+		{cluster, ns, "early-child-oom-job", "Job", "main", common.FormatTimeInSec(1797970150), "137", "false"},
+		{cluster, ns, "multi-ctr-job", "Job", "main", common.FormatTimeInSec(1797969200), "1", "true"},
 		{cluster, ns, "onfail-job", "Job", "main", common.FormatTimeInSec(1797968300), "2", "true"},
 		{cluster, ns, "onfail-job", "Job", "main", common.FormatTimeInSec(1797968360), "0", "true"},
 		{cluster, ns, "oom-group-job", "Job", "main", common.FormatTimeInSec(1797969600), "137", "true"},
@@ -819,6 +843,80 @@ func TestEventQueriesPromQL(t *testing.T) {
 							"value":  1.5,
 						}},
 					},
+				},
+			},
+			{
+				// PR #25 review regressions:
+				// - Pass 1: pod older than 300s whose first-ever restarts jump 0->2 emits count=2 (not 1).
+				// - Pass 2: same-reason Terminated(Error)[Running] -> Running -> Terminated(Error)[Failed] within 15 scrapes
+				//   emits the terminal failure without replaying across a later scrape gap; Completed sibling container in
+				//   a multi-container pod does not re-trigger when another container fails and flips pod phase to Failed.
+				"interval": "20s",
+				"input_series": []map[string]any{
+					{"series": `kube_pod_start_time{namespace="ns",pod="old-multi-rst",uid="uomr"}`, "values": `0x25`},
+					{"series": `kube_pod_container_status_restarts_total{namespace="ns",pod="old-multi-rst",uid="uomr",container="app"}`, "values": `0x19 2 2`},
+					{"series": `kube_pod_container_status_last_terminated_timestamp{namespace="ns",pod="old-multi-rst",uid="uomr",container="app"}`, "values": `_x20 395 395`},
+					{"series": `kube_pod_container_status_last_terminated_exitcode{namespace="ns",pod="old-multi-rst",uid="uomr",container="app"}`, "values": `_x20 137 137`},
+					{"series": `kube_pod_owner{namespace="ns",pod="old-multi-rst",uid="uomr",owner_kind="Job",owner_name="old-multi-rst-job"}`, "values": `1x25`},
+
+					{"series": `kube_pod_container_status_terminated_reason{namespace="ns",pod="err-run-err-fail",uid="uere",container="job",reason="Error"}`, "values": `_ _ 1 stale 1 1 stale 1`},
+					{"series": `kube_pod_status_phase{namespace="ns",pod="err-run-err-fail",uid="uere",phase="Failed"}`, "values": `_ _ _ _ 1 1 stale 1`},
+					{"series": `kube_pod_owner{namespace="ns",pod="err-run-err-fail",uid="uere",owner_kind="Job",owner_name="err-run-err-job"}`, "values": `1x10`},
+
+					{"series": `kube_pod_container_status_terminated_reason{namespace="ns",pod="multi-ok-sibling",uid="umos",container="c1",reason="Completed"}`, "values": `1x10`},
+					{"series": `kube_pod_container_status_terminated_reason{namespace="ns",pod="multi-ok-sibling",uid="umos",container="c2",reason="Error"}`, "values": `_ _ _ _ 1 1 stale 1`},
+					{"series": `kube_pod_status_phase{namespace="ns",pod="multi-ok-sibling",uid="umos",phase="Failed"}`, "values": `_ _ _ _ 1 1 stale 1`},
+					{"series": `kube_pod_owner{namespace="ns",pod="multi-ok-sibling",uid="umos",owner_kind="Job",owner_name="multi-ok-job"}`, "values": `1x10`},
+				},
+				"promql_expr_test": []map[string]any{
+					{
+						"expr":      q1,
+						"eval_time": "400s",
+						"exp_samples": []map[string]any{{
+							"labels": `{namespace="ns",pod="old-multi-rst",uid="uomr",container="app",owner_kind="Job",owner_name="old-multi-rst-job"}`,
+							"value":  790.637, // count=2 * ts=395 + 0.137 + 0.5
+						}},
+					},
+					{"expr": q1, "eval_time": "420s", "exp_samples": []any{}},
+					{
+						"expr":      q2,
+						"eval_time": "40s",
+						"exp_samples": []map[string]any{{
+							"labels": `{namespace="ns",pod="err-run-err-fail",uid="uere",container="job",owner_kind="Job",owner_name="err-run-err-job"}`,
+							"value":  1.501,
+						}},
+					},
+					{
+						"expr":      q2,
+						"eval_time": "80s",
+						"exp_samples": []map[string]any{
+							{
+								"labels": `{namespace="ns",pod="err-run-err-fail",uid="uere",container="job",owner_kind="Job",owner_name="err-run-err-job"}`,
+								"value":  1.5011,
+							},
+							{
+								"labels": `{namespace="ns",pod="multi-ok-sibling",uid="umos",container="c2",owner_kind="Job",owner_name="multi-ok-job"}`,
+								"value":  1.5011,
+							},
+						},
+					},
+					{
+						"expr":      q2Prom2,
+						"eval_time": "80s",
+						"exp_samples": []map[string]any{
+							{
+								"labels": `{namespace="ns",pod="err-run-err-fail",uid="uere",container="job",owner_kind="Job",owner_name="err-run-err-job"}`,
+								"value":  1.5011,
+							},
+							{
+								"labels": `{namespace="ns",pod="multi-ok-sibling",uid="umos",container="c2",owner_kind="Job",owner_name="multi-ok-job"}`,
+								"value":  1.5011,
+							},
+						},
+					},
+					{"expr": q2, "eval_time": "100s", "exp_samples": []any{}},
+					{"expr": q2, "eval_time": "140s", "exp_samples": []any{}},
+					{"expr": q2Prom2, "eval_time": "140s", "exp_samples": []any{}},
 				},
 			},
 			{
