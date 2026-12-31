@@ -8,6 +8,25 @@ Version 4 introduced significant updates, moving from the [versions 1-3 reposito
 
 Before tagging an official release, add its version, date and changes as the first `##` section (for example, `## 4.10.0 — 2026-12-17`). The workflow copies that section into the GitHub release and Helm chart changelog.
 
+## 4.11.0 — 2026-12-24
+
+### [GitHub release notes](https://github.com/densify-dev/container-data-collection/releases/tag/v4.11.0)
+
+### Added
+* **Non-restarting & `singleProcessOOMKill` container exit events:** Expanded container exit collection (`events.csv`) to a 3-pass pipeline covering restarting containers (`LastTerminationState`), non-restarting and final terminations (`State.Terminated`, including unowned `Job`s with `restartPolicy: Never` and final `OnFailure` completions), and Kubernetes ≥ 1.32 `singleProcessOOMKill: true` child-process OOM kills (`IsPid1=false`) via cAdvisor `container_oom_events_total` (automatically excluded on clusters known to be below Kubernetes `1.32`), plus a per-cluster warning when container restarts occur (`kube_pod_container_status_restarts_total > 0`) without `kube_pod_container_status_last_terminated_timestamp`.
+
+### Changed
+* **Chronological event ordering:** `container/events.csv` rows are now sorted chronologically per `(ClusterName, Namespace, EntityName, EntityType, ContainerName)` (ordering non-PID-1 child OOM kills before PID 1 exits on timestamp ties).
+* **Subquery interval & GMP support:** Extended PromQL scrape-interval multiplier expansion (`[*1:*1]`, `[*2:*1]`, `[*15:*1]`) to both range and step in `[range:step]` subqueries, and updated Google Managed Prometheus (`gmpQueryAdjuster`) to wrap inner `kube_*` instant selectors inside subquery `*_over_time` expressions before `max by` drops `exported_*` labels.
+* **OpenShift cluster Kubernetes version source:** Matching singular `job="apiserver"` in `kubernetes_build_info` means OpenShift cluster attributes (`cluster/attributes.csv`) now report the minimum API server Kubernetes version (`ApiServers.GetMinimum()`, matching non-OpenShift clusters) rather than falling back to the maximum node version (`Nodes.GetMaximum()`), which can differ during rolling upgrades.
+
+### Fixed
+* **Container exit edge cases & deduplication:** Fixed `restartPolicy: OnFailure` scrape-miss and CrashLoopBackOff timing gaps, made all three passes resilient to failed scrapes (bridging scrape gaps without false replays or post-termination repeats) and back-to-back `Error` → `Completed` transitions, aligned Pass 1 and Pass 3 subquery reads via `last_over_time` to prevent duplicate events on unaligned range steps and collapsed `last_terminated_reason` before `last_over_time` so a previous crash's reason cannot leak into the next crash, gated Pass 3 first-scrape child OOM detection on pod start time (`< 300s`) or recent container restart (`kube_pod_container_status_last_terminated_timestamp < 600s`, covering kubelet's 5m max `CrashLoopBackOff`) and clamped per-step counts to `100`, preserved terminal `phase="Failed"` exits shortly after restarts, narrowed Pass 1 OOM duplicate suppression so earlier child OOM kills and non-OOM `SIGKILL` (`137`) exits do not suppress child OOM events, handled worker-node clock skew in timestamp/count decoding, avoided OpenShift-absent metrics (`kube_pod_completion_time`, `kube_pod_created`-only, `kube_pod_container_status_terminated`-only), fixed singular OpenShift `job="apiserver"` Kubernetes version detection, and ensured a child OOM kill followed by a clean PID 1 exit (`0`)—or a non-`137` PID 1 exit on a restarting container (`LastTerminationState`)—emits two separate events (`137,false` and `<exitCode>,true`) while still suppressing group/PID-1 OOM duplicates. (For non-restarting `State.Terminated` failures, `kube-state-metrics` exposes no numeric exit code, so `reason="OOMKilled"` with pod `phase="Failed"` is reported as `137,true`.)
+
+### Removed
+* **Legacy `kube-state-metrics` restart fallback:** Dropped the fallback container restart event query for `kube-state-metrics < v2.12.0` or custom `--metric-allowlist` configurations that omit `kube_pod_container_status_last_terminated_timestamp` (affected clusters now log a warning when restarts are present without `kube_pod_container_status_last_terminated_timestamp`).
+* **Pre-1.28 hidden OOM-kill collection:** Dropped hidden OOM-kill collection on EOL Kubernetes `< 1.28`; `container_oom_events_total` is now queried only on clusters not known to be below Kubernetes `1.32` (`singleProcessOOMKill`).
+
 ## 4.10.0 — 2026-12-17
 
 ### [GitHub release notes](https://github.com/densify-dev/container-data-collection/releases/tag/v4.10.0)

@@ -471,9 +471,16 @@ func adjustIntervalToScrapeInterval(cluster string, query string) (q string, si 
 	if cluster == Empty {
 		return
 	}
+	return AdjustQueryIntervals(query, func(mName string) time.Duration {
+		return getScrapeInterval(cluster, mName)
+	})
+}
+
+func AdjustQueryIntervals(query string, intervalForMetric func(string) time.Duration) (q string, si time.Duration) {
+	q = query
 	for _, ifn := range intervalFunctions {
 		var scrapeInterval time.Duration
-		q, scrapeInterval = adjustIntervalsForFunction(cluster, q, ifn)
+		q, scrapeInterval = adjustIntervalsForFunction(q, ifn, intervalForMetric)
 		if scrapeInterval > 0 && (si == 0 || scrapeInterval < si) {
 			si = scrapeInterval
 		}
@@ -481,7 +488,7 @@ func adjustIntervalToScrapeInterval(cluster string, query string) (q string, si 
 	return
 }
 
-func adjustIntervalsForFunction(cluster string, query string, ifn intervalFunction) (q string, si time.Duration) {
+func adjustIntervalsForFunction(query string, ifn intervalFunction, intervalForMetric func(string) time.Duration) (q string, si time.Duration) {
 	var b strings.Builder
 	for i := 0; i < len(query); {
 		bodyStart, bodyEnd, ok := intervalFunctionCall(query, i, ifn)
@@ -492,12 +499,17 @@ func adjustIntervalsForFunction(cluster string, query string, ifn intervalFuncti
 		}
 
 		b.WriteString(query[i:bodyStart])
-		body := query[bodyStart:bodyEnd]
+		body, nestedInterval := adjustIntervalsForFunction(query[bodyStart:bodyEnd], ifn, intervalForMetric)
+		if nestedInterval > 0 && (si == 0 || nestedInterval < si) {
+			si = nestedInterval
+		}
 		if j, k := intervalInFunctionBody(body); j > -1 {
 			mName := metricNameFromExpression(body[:j])
 			scrapeInterval := defaultScrapeInterval
-			if mName != Empty {
-				scrapeInterval = getScrapeInterval(cluster, mName)
+			if mName != Empty && intervalForMetric != nil {
+				if resolved := intervalForMetric(mName); resolved > 0 {
+					scrapeInterval = resolved
+				}
 			}
 			if interval, changed := adjustedInterval(ifn, scrapeInterval, body[j+1:k]); changed {
 				b.WriteString(body[:j+1])
@@ -577,14 +589,24 @@ func intervalInFunctionBody(body string) (start, end int) {
 }
 
 func adjustedInterval(ifn intervalFunction, scrapeInterval time.Duration, interval string) (string, bool) {
+	if parts := strings.SplitN(interval, colon, 2); len(parts) == 2 {
+		left, right := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		var changed bool
+		if d, err := scrapeIntervalMultiplication(scrapeInterval, left); err == nil {
+			left = d.String()
+			changed = true
+		}
+		if d, err := scrapeIntervalMultiplication(scrapeInterval, right); err == nil {
+			right = d.String()
+			changed = true
+		}
+		if changed {
+			return left + colon + right, true
+		}
+		return interval, false
+	}
 	switch ifn {
 	case intervalFunction(OverTimeSuffix):
-		parts := strings.SplitN(interval, ":", 2)
-		if len(parts) == 2 {
-			if d, err := scrapeIntervalMultiplication(scrapeInterval, strings.TrimSpace(parts[1])); err == nil {
-				return parts[0] + ":" + d.String(), true
-			}
-		}
 	case irate, idelta:
 		if d, err := scrapeIntervalMultiplication(scrapeInterval, interval); err == nil {
 			return d.String(), true
@@ -683,6 +705,10 @@ func isPromFunctionNameChar(c byte) bool {
 	return c == '_' || c == ':' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
 }
 
+func GetScrapeInterval(cluster string, metricName string) time.Duration {
+	return getScrapeInterval(cluster, metricName)
+}
+
 func getScrapeInterval(cluster string, metricName string) (si time.Duration) {
 	if e, f := clusterExporters[cluster][getExporterPrefix(metricName)]; f && e != nil {
 		if e.ActualScrapeInterval > 0 {
@@ -717,46 +743,4 @@ func excludeQueryForCluster(cluster string, query string) bool {
 		}
 	}
 	return false
-}
-
-type ResolveMetricFunc func(cluster string, metricName string)
-type ResolveMetricMap map[string]ResolveMetricFunc
-
-var presentMetrics = make(map[string]map[string]bool)
-
-func ResolveMetrics(m ResolveMetricMap) (err error) {
-	et := TimeRangeEndTimeOnly()
-	for mName, f := range m {
-		mr := &metricResolver{metricName: mName, f: f}
-		query := AggOverTimeQuerySubQueries(mName+Braces, Present, Interval, UnknownValue)
-		query = fmt.Sprintf(`max(%s)`, query)
-		if _, err = CollectAndProcessMetric(query, et, mr.resolve); err != nil {
-			break
-		}
-	}
-	return
-}
-
-func IsMetricPresent(cluster, metricName string) bool {
-	return presentMetrics[cluster][metricName]
-}
-
-type metricResolver struct {
-	metricName string
-	f          ResolveMetricFunc
-}
-
-func (mr *metricResolver) resolve(cluster string, result model.Matrix) {
-	var clusterPresentMetrics map[string]bool
-	var f bool
-	if clusterPresentMetrics, f = presentMetrics[cluster]; !f {
-		clusterPresentMetrics = make(map[string]bool)
-		presentMetrics[cluster] = clusterPresentMetrics
-	}
-	if result.Len() > 0 {
-		clusterPresentMetrics[mr.metricName] = true
-		if mr.f != nil {
-			mr.f(cluster, mr.metricName)
-		}
-	}
 }

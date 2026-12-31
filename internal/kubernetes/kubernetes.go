@@ -152,15 +152,18 @@ func GetNodeVersion(cluster, node string) (s string) {
 	return
 }
 
-func HasMinimumVersion(cluster string, major, minor uint64) bool {
-	if ckv, f := clusterKubernetesVersions[cluster]; f {
-		return hasMinimum(&BuildInfo{Major: major, Minor: minor}, ckv.Nodes)
+// IsKnownBelowVersion reports whether the cluster's maximum detected node (or API server fallback)
+// Kubernetes version is strictly below major.minor. Returns false when no version was detected.
+func IsKnownBelowVersion(cluster string, major, minor uint64) bool {
+	ckv := clusterKubernetesVersions[cluster]
+	if ckv == nil {
+		return false
 	}
-	return false
-}
-
-func hasMinimum(bi *BuildInfo, tvs *TypedVersions) bool {
-	return Compare(bi, tvs.GetMinimum()) <= 0
+	bi := ckv.Nodes.GetMaximum()
+	if bi == nil {
+		bi = ckv.ApiServers.GetMaximum()
+	}
+	return bi != nil && Compare(bi, &BuildInfo{Major: major, Minor: minor}) < 0
 }
 
 const (
@@ -168,7 +171,7 @@ const (
 	major       = "major"
 	minor       = "minor"
 	kubelet     = "kubelet"
-	apiServers  = "apiservers"
+	apiServer   = "apiserver"
 	apiServers2 = "api-servers"
 )
 
@@ -185,7 +188,7 @@ func getVersion(cluster string, result model.Matrix) {
 	for _, ss := range result {
 		if bil, f := common.GetLabelsValues(ss, buildInfoLabels); f {
 			var tvs *TypedVersions
-			if strings.Contains(bil[common.Job], apiServers) || strings.Contains(bil[common.Job], apiServers2) {
+			if strings.Contains(bil[common.Job], apiServer) || strings.Contains(bil[common.Job], apiServers2) {
 				tvs = cvs.ApiServers
 			} else if strings.Contains(bil[common.Job], nodes) || strings.Contains(bil[common.Job], kubelet) {
 				tvs = cvs.Nodes

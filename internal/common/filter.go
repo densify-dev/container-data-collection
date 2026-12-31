@@ -11,6 +11,10 @@ import (
 
 var errNoData = errors.New("no data returned, model.Matrix is empty")
 
+func IsNoDataError(err error) bool {
+	return errors.Is(err, errNoData)
+}
+
 type labelFilter struct {
 	labelNames string
 	labels     string

@@ -173,3 +173,46 @@ func TestAdjustIntervalToScrapeIntervalOverTimeResolution(t *testing.T) {
 		t.Fatalf("adjustIntervalToScrapeInterval() scrape interval = %v, want %v", si, 30*time.Second)
 	}
 }
+
+func TestAdjustIntervalToScrapeIntervalSubqueryMultipliers(t *testing.T) {
+	cluster := "subquery-test"
+	clusterExporters[cluster] = map[string]*clusterExporter{
+		"kube":      {ActualScrapeInterval: 20 * time.Second},
+		"container": {ActualScrapeInterval: time.Minute},
+	}
+	t.Cleanup(func() { delete(clusterExporters, cluster) })
+
+	ksmQuery := `(idelta((max by (namespace,pod,uid,container) (kube_pod_container_status_restarts_total{}))[*2:*1]) > 0) or (count_over_time((max by (namespace,pod,uid,container) (kube_pod_container_status_last_terminated_timestamp{}))[*2:*1]) == 1)`
+	gotKsm, siKsm := adjustIntervalToScrapeInterval(cluster, ksmQuery)
+	wantKsm := strings.ReplaceAll(ksmQuery, "[*2:*1]", "[40s:20s]")
+	if gotKsm != wantKsm || siKsm != 20*time.Second {
+		t.Fatalf("adjustIntervalToScrapeInterval(ksm) = (%q, %v), want (%q, 20s)", gotKsm, siKsm, wantKsm)
+	}
+
+	cadvisorQuery := `idelta((max by (namespace,pod,container,id,name) (container_oom_events_total{container!=""}))[*2:*1]) > 0`
+	gotCad, siCad := adjustIntervalToScrapeInterval(cluster, cadvisorQuery)
+	wantCad := strings.ReplaceAll(cadvisorQuery, "[*2:*1]", "[2m0s:1m0s]")
+	if gotCad != wantCad || siCad != time.Minute {
+		t.Fatalf("adjustIntervalToScrapeInterval(cadvisor) = (%q, %v), want (%q, 1m0s)", gotCad, siCad, wantCad)
+	}
+}
+
+func TestGmpQueryAdjusterSubqueryOverTimeWrapsInnerSelectors(t *testing.T) {
+	// Plain range-vector _over_time still wraps on the outside.
+	rangeQuery := `max_over_time(kube_job_spec_parallelism{}[5m])`
+	if got, want := gmpQueryAdjuster(rangeQuery), wrapGmpExportedLabels(rangeQuery); got != want {
+		t.Fatalf("gmpQueryAdjuster(range) = %q, want %q", got, want)
+	}
+	// Non-KSM _over_time remains untouched.
+	nonKsm := `max_over_time(node_cpu_seconds_total{}[5m])`
+	if got := gmpQueryAdjuster(nonKsm); got != nonKsm {
+		t.Fatalf("gmpQueryAdjuster(nonKsm) = %q, want %q", got, nonKsm)
+	}
+	// Subquery _over_time wraps inner kube_* instant selectors before `max by` drops exported_* labels.
+	subquery := `count_over_time((max by (namespace,pod,uid,container) (kube_pod_container_status_last_terminated_timestamp{}))[*2:*1])`
+	got := gmpQueryAdjuster(subquery)
+	want := `count_over_time((max by (namespace,pod,uid,container) (` + wrapGmpExportedLabels(`kube_pod_container_status_last_terminated_timestamp{}`) + `))[*2:*1])`
+	if got != want {
+		t.Fatalf("gmpQueryAdjuster(subquery) = %q, want %q", got, want)
+	}
+}
