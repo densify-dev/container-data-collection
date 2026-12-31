@@ -38,9 +38,11 @@ const (
 	residualFactor                    = isPid1Factor / exitCodeFactor
 	fractionOffset                    = 0.5
 	maxEventCount                     = 100 // should probably be a single digit, take 100 to be on the safe side
+	oomReconciliationMarker           = 2   // Pass 2 has count 1 except for a successful pod's correction.
 	gapLookbackMultiplier             = 15
 	newPodMaxAgeSeconds        int64  = 300
 	restartedCtrMaxAgeSeconds  int64  = 2 * newPodMaxAgeSeconds
+	firstOomLookback                  = 5 * time.Minute
 	staleEventGrace                   = 5 * time.Minute
 	scrapeClockSkewGrace              = time.Minute
 	exactExitClockSkew                = 15 * time.Second
@@ -140,6 +142,13 @@ type eventQueryPass struct {
 	baseQuery string
 }
 
+func (p eventQueryPass) query(groupClause string) string {
+	if p.kind == passSingleProcessOom {
+		return makeSingleProcessOomEventQuery(groupClause)
+	}
+	return p.baseQuery + groupClause
+}
+
 func buildEventQueryPasses(interval time.Duration) []eventQueryPass {
 	return []eventQueryPass{
 		{kind: passLastTerminated, baseQuery: makeRestartEventQuery(int64(interval.Seconds()))},
@@ -147,7 +156,7 @@ func buildEventQueryPasses(interval time.Duration) []eventQueryPass {
 		// In Kubernetes >= 1.32, kubelet supports singleProcessOOMKill: true on cgroups v2
 		// (https://github.com/kubernetes/kubernetes/pull/126096), allowing child-process OOM kills
 		// where PID 1 stays alive without triggering a KSM container exit or restart.
-		{kind: passSingleProcessOom, baseQuery: makeSingleProcessOomEventQuery()},
+		{kind: passSingleProcessOom},
 	}
 }
 
@@ -228,12 +237,18 @@ func makeTerminatedEventQuery() string {
 	// are not suppressed as transient pre-restart samples (which occur while pod phase="Running").
 	failedTerminalHint := fmt.Sprintf("(((%s >= %.3f) and on (%s) %s) * 0 + %.4f or (%s * 0))",
 		mappedExitCode, minNonZeroExitFraction, byPod, podFailed, auxiliaryFlagFraction, term)
-	return fmt.Sprintf("(%s + (%s + %s + %.1f))", trig, mappedExitCode, failedTerminalHint, fractionOffset)
+	firstSucceeded := fmt.Sprintf("count_over_time((%s)[*%d:*1]) == 1", podSucceeded, gapLookbackMultiplier)
+	reconcile := fmt.Sprintf("((%s and on (%s) (%s)) + %.1f)", oomSucceeded, byPod, firstSucceeded, oomReconciliationMarker+fractionOffset)
+	return fmt.Sprintf("((%s + (%s + %s + %.1f)) or %s)", trig, mappedExitCode, failedTerminalHint, fractionOffset, reconcile)
 }
 
-func makeSingleProcessOomEventQuery() string {
-	const cgroupFilter = `container!="",container!="POD",name!~"k8s_POD_.*"`
-	oom := fmt.Sprintf(`max by (namespace,pod,container,id,name) (%s{%s})`, cadvisorOomKillsMetric, cgroupFilter)
+func makeSingleProcessOomEventQuery(groupClause string) string {
+	const (
+		cgroupFilter = `container!="",container!="POD",name!~"k8s_POD_.*"`
+		byCgroup     = "namespace,pod,container,id,name"
+		byOwnerCtr   = "namespace,pod,container,owner_kind,owner_name,job,replicaset,replicationcontroller"
+	)
+	oom := fmt.Sprintf(`max by (%s) (%s{%s})`, byCgroup, cadvisorOomKillsMetric, cgroupFilter)
 	oomSubq := fmt.Sprintf("(%s)[*2:*1]", oom)
 	oomGapSubq := fmt.Sprintf("(%s)[*%d:*1]", oom, gapLookbackMultiplier)
 	podStart := fmt.Sprintf("max by (namespace,pod) (%s{} or %s{})", ksmPodStartTime, ksmPodCreated)
@@ -241,10 +256,21 @@ func makeSingleProcessOomEventQuery() string {
 	// kube_pod_container_status_last_terminated_timestamp (present in both kubex-automation-stack and OpenShift).
 	// Allow 600s (restartedCtrMaxAgeSeconds) so a container resuming after kubelet's 5m max CrashLoopBackOff is covered.
 	lastRestart := fmt.Sprintf("max by (namespace,pod,container) (%s{})", ksmLastTerminatedTimestamp)
-	firstOom := fmt.Sprintf("((last_over_time(%s) > 0) and (count_over_time(%s) == 1))", oomSubq, oomGapSubq)
-	oomPresent := fmt.Sprintf("(count_over_time((%s)[*1:*1]) > 0)", oom)
-	oomCount := fmt.Sprintf("clamp_max(sum by (namespace,pod,container) (((round(idelta(%s)) > 0) or (%s and on (namespace,pod) ((time() - %s) < %d)) or (%s and on (namespace,pod,container) ((time() - %s) < %d))) and %s), %d)",
-		oomGapSubq, firstOom, podStart, newPodMaxAgeSeconds, firstOom, lastRestart, restartedCtrMaxAgeSeconds, oomPresent, maxEventCount)
+	// Match the newest grid point. The cAdvisor selector sets the grid's interval even without a sample.
+	// Prometheus 2.x also includes the preceding point at the range boundary.
+	gridTime := fmt.Sprintf("max_over_time((absent(%s{%s}) * 0 + time() or vector(time()))[*1:*1])", cadvisorOomKillsMetric, cgroupFilter)
+	oomPresent := fmt.Sprintf("(last_over_time((%s * 0 + time())[*1:*1]) == on () group_left %s)", oom, gridTime)
+	firstOom := fmt.Sprintf("((last_over_time(%s) > 0) and (count_over_time(%s) == 1) and %s)", oomSubq, oomGapSubq, oomPresent)
+	pending := fmt.Sprintf("max_over_time((%s)[%s:*1])", firstOom, firstOomLookback)
+	// Keep the first positive count until KSM metadata and ownership can both match it.
+	ready := fmt.Sprintf("(((%s and on (namespace,pod) ((time() - %s) < %d)) or (%s and on (namespace,pod,container) ((time() - %s) < %d)))%s)",
+		pending, podStart, newPodMaxAgeSeconds, pending, lastRestart, restartedCtrMaxAgeSeconds, groupClause)
+	readyByCgroup := fmt.Sprintf("max by (%s) (%s)", byCgroup, ready)
+	firstReady := fmt.Sprintf("(%s and on (%s) (count_over_time((%s)[%s:*1]) == 1))", ready, byCgroup, readyByCgroup, firstOomLookback)
+	increase := fmt.Sprintf("(((round(idelta(%s)) > 0) and %s)%s)", oomGapSubq, oomPresent, groupClause)
+	// A later increment can be ready in the same step as the retained first count.
+	oomCount := fmt.Sprintf(`clamp_max(sum by (%s) (%s or label_replace(%s, "oom_first", "true", "container", ".+")), %d)`,
+		byOwnerCtr, increase, firstReady, maxEventCount)
 	return fmt.Sprintf("(%s + (%.4f + %.1f))", oomCount, hiddenOomKillFraction, fractionOffset)
 }
 
@@ -303,9 +329,9 @@ type pass1ExitRecord struct {
 }
 
 type pass2ExitRecord struct {
-	ts       model.Time
-	exitCode int
-	terminal bool
+	eventIndex int
+	exitIndex  int
+	terminal   bool
 }
 
 type containerExitRecord struct {
@@ -398,6 +424,12 @@ func (acc *clusterEventAccumulator) addMatrix(cluster string, pass eventPassKind
 				childOomHint := ev.exitCode == 0 && auxFlag
 				terminalFailure := ev.exitCode != 0 && auxFlag
 				ev.isPid1 = true
+				if ev.count == oomReconciliationMarker {
+					if acc.reconcilePass2Oom(incKey, pcKey, ev.time) {
+						acc.seenInPass[pass][stepKey] = true
+					}
+					continue
+				}
 				if !terminalFailure && acc.isTransientPreRestartDuplicate(incKey, ev) {
 					continue
 				}
@@ -406,9 +438,9 @@ func (acc *clusterEventAccumulator) addMatrix(cluster string, pass eventPassKind
 				}
 				acc.seenInPass[pass][stepKey] = true
 				acc.pass2ByInc[incKey] = pass2ExitRecord{
-					ts:       ev.time,
-					exitCode: ev.exitCode,
-					terminal: childOomHint || terminalFailure,
+					eventIndex: len(acc.events),
+					exitIndex:  len(acc.exitsByPodCtr[pcKey]),
+					terminal:   childOomHint || terminalFailure,
 				}
 				acc.exitsByPodCtr[pcKey] = append(acc.exitsByPodCtr[pcKey], containerExitRecord{ev: ev, pass: pass})
 				acc.events = append(acc.events, recordedEvent{fields: fields, ev: ev})
@@ -425,6 +457,30 @@ func (acc *clusterEventAccumulator) addMatrix(cluster string, pass eventPassKind
 			}
 		}
 	}
+}
+
+func (acc *clusterEventAccumulator) reconcilePass2Oom(incKey containerIncarnationKey, pcKey podContainerKey, succeededAt model.Time) bool {
+	// A correction can replace an observation from this collection only.
+	prev, ok := acc.pass2ByInc[incKey]
+	if !ok || prev.terminal {
+		return false
+	}
+	event := &acc.events[prev.eventIndex]
+	if event.ev.exitCode != oomKillExitCode || event.ev.time >= succeededAt {
+		return false
+	}
+	for _, p1 := range acc.pass1ByInc[incKey] {
+		if p1.ev.time.Time().After(event.ev.time.Time().Add(exactExitClockSkew)) && p1.ev.time <= succeededAt {
+			return false
+		}
+	}
+	// Correct the first observation before Pass 3 checks nearby PID 1 exits.
+	event.ev.exitCode = 0
+	acc.exitsByPodCtr[pcKey][prev.exitIndex].ev = event.ev
+	prev.terminal = true
+	acc.pass2ByInc[incKey] = prev
+	acc.childOomHints = append(acc.childOomHints, childOomHintRecord{pcKey: pcKey, fields: event.fields, exitTime: event.ev.time})
+	return true
 }
 
 func (acc *clusterEventAccumulator) isTransientPreRestartDuplicate(incKey containerIncarnationKey, ev decodedExitEvent) bool {
@@ -449,12 +505,13 @@ func (acc *clusterEventAccumulator) isDuplicatePass2Termination(incKey container
 	// If this container incarnation already emitted a Pass 2 termination with the same exit code
 	// (e.g., a Completed Job reappearing after a >15-scrape KSM outage, or a finished container in a
 	// multi-container pod whose phase later flips Running -> Failed) and no Pass 1 restart occurred
-	// after prev.ts, suppress the replay.
-	if ev.exitCode != prev.exitCode {
+	// after the prior observation, suppress the replay.
+	prevEvent := acc.events[prev.eventIndex].ev
+	if ev.exitCode != prevEvent.exitCode {
 		return false
 	}
 	for _, p1 := range acc.pass1ByInc[incKey] {
-		if p1.ev.time.Time().After(prev.ts.Time().Add(exactExitClockSkew)) {
+		if p1.ev.time.Time().After(prevEvent.time.Time().Add(exactExitClockSkew)) {
 			return false
 		}
 	}
@@ -617,7 +674,7 @@ func getEvents(passes []eventQueryPass, groupClauses map[string]*queryProcessorB
 	for _, pass := range passes {
 		for _, groupClause := range clauses {
 			processor := groupClauses[groupClause].getQueryProcessor()
-			query := pass.baseQuery + groupClause
+			query := pass.query(groupClause)
 			results, _, err := common.CollectMetric(2, query, rng)
 			for cluster, result := range results {
 				if result == nil || common.IsNoDataError(result.Error) {

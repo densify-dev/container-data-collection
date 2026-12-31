@@ -499,7 +499,10 @@ func adjustIntervalsForFunction(query string, ifn intervalFunction, intervalForM
 		}
 
 		b.WriteString(query[i:bodyStart])
-		body := query[bodyStart:bodyEnd]
+		body, nestedInterval := adjustIntervalsForFunction(query[bodyStart:bodyEnd], ifn, intervalForMetric)
+		if nestedInterval > 0 && (si == 0 || nestedInterval < si) {
+			si = nestedInterval
+		}
 		if j, k := intervalInFunctionBody(body); j > -1 {
 			mName := metricNameFromExpression(body[:j])
 			scrapeInterval := defaultScrapeInterval

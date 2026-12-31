@@ -53,7 +53,7 @@ func TestEventQueriesAreSingleLineAndAdjustable(t *testing.T) {
 			t.Fatalf("pass %d baseQuery contains newline: %q", pass.kind, pass.baseQuery)
 		}
 		for clause := range clauses {
-			q := pass.baseQuery + clause
+			q := pass.query(clause)
 			if strings.ContainsAny(q, "\r\n") {
 				t.Fatalf("pass %d full query contains newline: %q", pass.kind, q)
 			}
@@ -411,6 +411,44 @@ func TestThreePassEventDeduplicationAndCsvOutput(t *testing.T) {
 	}
 }
 
+func TestPass2ReconcilesChildOomBeforeDeduplication(t *testing.T) {
+	processor := &common.QueryProcessor{MetricFields: []model.LabelName{common.Container}}
+	peep := &ProcessExitEventProvider{}
+	pid1 := model.Metric{"namespace": "ns", "pod": "job-pod", "uid": "u", "container": "worker"}
+	cadvisor := model.Metric{"namespace": "ns", "pod": "job-pod", "container": "worker"}
+	add := func(acc *clusterEventAccumulator, pass eventPassKind, metric model.Metric, seconds int64, value model.SampleValue) {
+		acc.addMatrix("cluster", pass, model.Matrix{{
+			Metric: metric,
+			Values: []model.SamplePair{{Timestamp: model.TimeFromUnix(seconds), Value: value}},
+		}}, processor, peep)
+	}
+	const firstExit, childKill, succeeded = 1797970360, 1797970300, 1797970700
+	acc := newClusterEventAccumulator(2*time.Minute, time.Minute)
+	add(acc, passStateTerminated, pid1, firstExit, 1.637)
+	add(acc, passStateTerminated, pid1, succeeded, 2.5001)
+	add(acc, passSingleProcessOom, cadvisor, childKill, 1.6371)
+	events := acc.finalEvents()
+	if len(events) != 2 || events[0].ev != (decodedExitEvent{time: model.TimeFromUnix(firstExit), exitCode: 0, isPid1: true, count: 1}) ||
+		events[1].ev != (decodedExitEvent{time: model.TimeFromUnix(childKill), exitCode: 137, isPid1: false, count: 1}) {
+		t.Fatalf("want corrected PID 1 exit and original child OOM, got %+v", events)
+	}
+
+	acc = newClusterEventAccumulator(2*time.Minute, time.Minute)
+	add(acc, passStateTerminated, pid1, succeeded, 2.5001)
+	if events := acc.finalEvents(); len(events) != 0 {
+		t.Fatalf("correction without an original exit must not emit another exit, got %+v", events)
+	}
+
+	acc = newClusterEventAccumulator(2*time.Minute, time.Minute)
+	add(acc, passLastTerminated, pid1, firstExit+270, firstExit+270+0.501)
+	add(acc, passStateTerminated, pid1, firstExit, 1.637)
+	add(acc, passStateTerminated, pid1, succeeded, 2.5001)
+	events = acc.finalEvents()
+	if len(events) != 2 || events[1].ev.exitCode != 137 {
+		t.Fatalf("success after a restart must not reclassify an earlier attempt, got %+v", events)
+	}
+}
+
 func TestEventQueriesPromQL(t *testing.T) {
 	promtool, err := exec.LookPath("promtool")
 	if err != nil {
@@ -426,14 +464,18 @@ func TestEventQueriesPromQL(t *testing.T) {
 	}
 
 	// Use the real common.AdjustQueryIntervals (and common.GmpQueryAdjuster) instead of manual strings.ReplaceAll.
-	q1, _ := adjustEventQueryForTest(passes[passLastTerminated].baseQuery+directClause, 20*time.Second, 20*time.Second)
-	q2, _ := adjustEventQueryForTest(passes[passStateTerminated].baseQuery+directClause, 20*time.Second, 20*time.Second)
-	q3, _ := adjustEventQueryForTest(passes[passSingleProcessOom].baseQuery+directClause, 20*time.Second, 20*time.Second)
-	q2Gmp, _ := adjustEventQueryForTest(common.GmpQueryAdjuster(passes[passStateTerminated].baseQuery+directClause), 20*time.Second, 20*time.Second)
+	q1, _ := adjustEventQueryForTest(passes[passLastTerminated].query(directClause), 20*time.Second, 20*time.Second)
+	q2, _ := adjustEventQueryForTest(passes[passStateTerminated].query(directClause), 20*time.Second, 20*time.Second)
+	q3, _ := adjustEventQueryForTest(passes[passSingleProcessOom].query(directClause), 20*time.Second, 20*time.Second)
+	q2Gmp, _ := adjustEventQueryForTest(common.GmpQueryAdjuster(passes[passStateTerminated].query(directClause)), 20*time.Second, 20*time.Second)
 	// Emulate Prometheus 2.x closed subquery windows ([t-d, t] includes one extra boundary point vs Prometheus 3.x (t-d, t]).
 	q2Prom2 := strings.ReplaceAll(q2, "[5m0s:20s]", "[5m20s:20s]")
-	q1Step38, _ := adjustEventQueryForTest(passes[passLastTerminated].baseQuery+directClause, 38*time.Second, 38*time.Second)
-	q3Step38, _ := adjustEventQueryForTest(passes[passSingleProcessOom].baseQuery+directClause, 38*time.Second, 38*time.Second)
+	q1Step38, _ := adjustEventQueryForTest(passes[passLastTerminated].query(directClause), 38*time.Second, 38*time.Second)
+	q3Step38, _ := adjustEventQueryForTest(passes[passSingleProcessOom].query(directClause), 38*time.Second, 38*time.Second)
+	q3Mixed, _ := adjustEventQueryForTest(passes[passSingleProcessOom].query(directClause), 120*time.Second, 60*time.Second)
+	q3MixedGmp, _ := adjustEventQueryForTest(common.GmpQueryAdjuster(passes[passSingleProcessOom].query(directClause)), 120*time.Second, 60*time.Second)
+	lateMeta := `{namespace="ns",pod="late-meta",container="worker",owner_kind="Job",owner_name="job"}`
+	lateOwner := `{namespace="ns",pod="late-owner",container="worker",owner_kind="Job",owner_name="job"}`
 	warnQ := warnMissingLastTerminatedTimestampQuery(time.Hour)
 
 	tests := map[string]any{
@@ -447,6 +489,9 @@ func TestEventQueriesPromQL(t *testing.T) {
 					{"series": `kube_pod_start_time{namespace="ns",pod="unaligned-oom",uid="u-uo"}`, "values": `_x55 55x75`},
 					{"series": `kube_pod_owner{namespace="ns",pod="unaligned-oom",uid="u-uo",owner_kind="Job",owner_name="unaligned-job"}`, "values": `_x55 1x75`},
 
+					{"series": `container_oom_events_total{namespace="ns",pod="unaligned-stale",container="app",id="/kubepods/p2/c1",name="c1"}`, "values": `_x38 0 _x36 1 _ stale`},
+					{"series": `kube_pod_owner{namespace="ns",pod="unaligned-stale",uid="u-us",owner_kind="Job",owner_name="stale-job"}`, "values": `1x125`},
+
 					{"series": `kube_pod_container_status_restarts_total{namespace="ns",pod="unaligned-rst",uid="u-ur",container="app"}`, "values": `_x60 1x18 2x50`},
 					{"series": `kube_pod_container_status_last_terminated_timestamp{namespace="ns",pod="unaligned-rst",uid="u-ur",container="app"}`, "values": `_x60 70x18 78x50`},
 					{"series": `kube_pod_container_status_last_terminated_exitcode{namespace="ns",pod="unaligned-rst",uid="u-ur",container="app"}`, "values": `_x60 42x18 137x50`},
@@ -455,7 +500,10 @@ func TestEventQueriesPromQL(t *testing.T) {
 					{"series": `kube_pod_owner{namespace="ns",pod="unaligned-rst",uid="u-ur",owner_kind="Job",owner_name="unaligned-job"}`, "values": `_x55 1x75`},
 				},
 				"promql_expr_test": []map[string]any{
-					{"expr": q3Step38, "eval_time": "80s", "exp_samples": []any{}},
+					{"expr": q3Step38, "eval_time": "80s", "exp_samples": []map[string]any{{
+						"labels": `{namespace="ns",pod="unaligned-stale",container="app",owner_kind="Job",owner_name="stale-job"}`,
+						"value":  1.6371,
+					}}},
 					{
 						"expr":      q3Step38,
 						"eval_time": "118s",
@@ -917,6 +965,56 @@ func TestEventQueriesPromQL(t *testing.T) {
 					{"expr": q2, "eval_time": "100s", "exp_samples": []any{}},
 					{"expr": q2, "eval_time": "140s", "exp_samples": []any{}},
 					{"expr": q2Prom2, "eval_time": "140s", "exp_samples": []any{}},
+				},
+			},
+			{
+				// An OOMKilled container in a Job can exit 0 before its sibling exits and the pod succeeds.
+				"interval": "20s",
+				"input_series": []map[string]any{
+					{"series": `kube_pod_owner{namespace="ns",pod="oom-sibling",uid="u-s",owner_kind="Job",owner_name="job"}`, "values": `1x8`},
+					{"series": `kube_pod_container_status_terminated_reason{namespace="ns",pod="oom-sibling",uid="u-s",container="app",reason="OOMKilled"}`, "values": `_ _ 1x7`},
+					{"series": `kube_pod_container_status_terminated_reason{namespace="ns",pod="oom-sibling",uid="u-s",container="sibling",reason="Completed"}`, "values": `_ _ _ _ 1x4`},
+					{"series": `kube_pod_status_phase{namespace="ns",pod="oom-sibling",uid="u-s",phase="Succeeded"}`, "values": `0x3 1x4`},
+				},
+				"promql_expr_test": []map[string]any{
+					{"expr": q2, "eval_time": "40s", "exp_samples": []map[string]any{
+						{"labels": `{namespace="ns",pod="oom-sibling",uid="u-s",container="app",owner_kind="Job",owner_name="job"}`, "value": 1.637},
+					}},
+					{"expr": q2, "eval_time": "80s", "exp_samples": []map[string]any{
+						{"labels": `{namespace="ns",pod="oom-sibling",uid="u-s",container="app",owner_kind="Job",owner_name="job"}`, "value": 2.5001},
+						{"labels": `{namespace="ns",pod="oom-sibling",uid="u-s",container="sibling",owner_kind="Job",owner_name="job"}`, "value": 1.5},
+					}},
+					{"expr": q2, "eval_time": "100s", "exp_samples": []any{}},
+				},
+			},
+			{
+				// cAdvisor sees a positive first sample before the KSM metadata or ownership join is available.
+				"interval": "60s",
+				"input_series": []map[string]any{
+					{"series": `container_oom_events_total{namespace="ns",pod="late-meta",container="worker",id="/kubepods/m/c1",name="c1"}`, "values": `_ 1 1 1 2 2`},
+					{"series": `kube_pod_start_time{namespace="ns",pod="late-meta",uid="u-m"}`, "values": `_ _ 15 _ 15`},
+					{"series": `kube_pod_owner{namespace="ns",pod="late-meta",uid="u-m",owner_kind="Job",owner_name="job"}`, "values": `_ _ 1 _ 1`},
+					{"series": `container_oom_events_total{namespace="ns",pod="late-owner",container="worker",id="/kubepods/o/c1",name="c1"}`, "values": `_ 2 3 3 stale _`},
+					{"series": `container_oom_events_total{namespace="ns",pod="late-owner",container="worker",id="/kubepods/o/c2",name="c2"}`, "values": `_ _ _ _ 1 1`},
+					{"series": `kube_pod_start_time{namespace="ns",pod="late-owner",uid="u-o"}`, "values": `0 _ 0 _ 0`},
+					{"series": `kube_pod_owner{namespace="ns",pod="late-owner",uid="u-o",owner_kind="Job",owner_name="job"}`, "values": `_ _ 1 _ 1`},
+				},
+				"promql_expr_test": []map[string]any{
+					{"expr": q3Mixed, "eval_time": "60s", "exp_samples": []any{}},
+					{"expr": q3Mixed, "eval_time": "120s", "exp_samples": []map[string]any{
+						{"labels": lateMeta, "value": 1.6371},
+						{"labels": lateOwner, "value": 3.6371},
+					}},
+					{"expr": q3MixedGmp, "eval_time": "120s", "exp_samples": []map[string]any{
+						{"labels": lateMeta, "value": 1.6371},
+						{"labels": lateOwner, "value": 3.6371},
+					}},
+					{"expr": q3Mixed, "eval_time": "180s", "exp_samples": []any{}},
+					{"expr": q3Mixed, "eval_time": "240s", "exp_samples": []map[string]any{
+						{"labels": lateMeta, "value": 1.6371},
+						{"labels": lateOwner, "value": 1.6371},
+					}},
+					{"expr": q3Mixed, "eval_time": "300s", "exp_samples": []any{}},
 				},
 			},
 			{
